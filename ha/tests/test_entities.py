@@ -364,10 +364,73 @@ async def test_slot_next_head_waiter_and_bounds(hass, aioclient_mock, mock_entry
     assert st.attributes["project"] == "web-app"
     assert len(st.attributes["queue"]) == 10
     assert st.attributes["queue"][0] == {
-        "position": 1, "project": "web-app", "label": "gate-1", "kind": "gate", "key": "PROJ-42",
+        "lane": "heavy", "position": 1, "project": "web-app", "label": "gate-1", "kind": "gate", "key": "PROJ-42",
         "url": "https://tracker.example/issues/PROJ-42", "wait_s": 60, "eta": "2026-11-10T10:05:00Z",
     }  # fmt: skip
     assert hass.states.get("sensor.host_compile_slot_next").state == "cargo-build"
+
+
+async def test_slot_next_lanes_switch_on_orders_heavy_first(hass, aioclient_mock, mock_entry, status):
+    status["slots"]["heavy"]["image_lane"] = True
+    status["slots"]["heavy"]["waiters"] = [
+        _waiter(2, lane="image", label="img-2"),
+        _waiter(1, lane="image", label="img-1", key="PROJ-9"),
+        _waiter(2, lane="heavy", label="gate-2"),
+        _waiter(1, lane="heavy", label="gate-1"),
+    ]
+    await setup(hass, mock_entry, aioclient_mock, status)
+    st = hass.states.get("sensor.host_heavy_slot_next")
+    assert st.state == "gate-1"
+    assert st.attributes["count"] == 4
+    assert [(w["lane"], w["position"], w["label"]) for w in st.attributes["queue"]] == [
+        ("heavy", 1, "gate-1"), ("heavy", 2, "gate-2"), ("image", 1, "img-1"), ("image", 2, "img-2"),
+    ]  # fmt: skip
+
+
+async def test_slot_next_lanes_switch_off_is_the_whole_queue(hass, aioclient_mock, mock_entry, status):
+    status["slots"]["heavy"]["image_lane"] = False
+    status["slots"]["heavy"]["waiters"] = [
+        _waiter(3, lane="heavy", kind="image", label="img"),
+        _waiter(1, lane="heavy"),
+        _waiter(2, lane="heavy"),
+    ]
+    await setup(hass, mock_entry, aioclient_mock, status)
+    st = hass.states.get("sensor.host_heavy_slot_next")
+    assert [(w["lane"], w["position"], w["label"]) for w in st.attributes["queue"]] == [
+        ("heavy", 1, "gate-1"), ("heavy", 2, "gate-2"), ("heavy", 3, "img"),
+    ]  # fmt: skip
+
+
+async def test_slot_next_without_lane_is_heavy_in_position_order(hass, aioclient_mock, mock_entry, status):
+    status["slots"]["heavy"]["waiters"] = [_waiter(2), _waiter(1)]
+    await setup(hass, mock_entry, aioclient_mock, status)
+    st = hass.states.get("sensor.host_heavy_slot_next")
+    assert [(w["lane"], w["position"]) for w in st.attributes["queue"]] == [("heavy", 1), ("heavy", 2)]
+
+
+async def test_slot_next_missing_lane_is_the_slots_own_name(hass, aioclient_mock, mock_entry, status):
+    status["slots"]["compile"]["waiters"] = [_waiter(1, label="cargo-build")]
+    status["slots"]["heavy"]["waiters"] = [_waiter(1)]
+    await setup(hass, mock_entry, aioclient_mock, status)
+    assert hass.states.get("sensor.host_compile_slot_next").attributes["queue"][0]["lane"] == "compile"
+    assert hass.states.get("sensor.host_heavy_slot_next").attributes["queue"][0]["lane"] == "heavy"
+
+
+async def test_dashboard_queue_card_marks_image_lane(hass, aioclient_mock, mock_entry, status):
+    from pathlib import Path
+
+    import yaml
+    from homeassistant.helpers.template import Template
+
+    status["slots"]["heavy"]["waiters"] = [_waiter(1, lane="heavy"), _waiter(1, lane="image", label="img-1")]
+    await setup(hass, mock_entry, aioclient_mock, status)
+    board = yaml.safe_load((Path(__file__).parents[1] / "dashboard" / "loadgov.yaml").read_text())
+    card = next(
+        c for s in board["views"][0]["sections"] for c in s["cards"] if c.get("type") == "markdown"
+    )
+    text = Template(card["content"], hass).async_render()
+    assert "- #1 gate-1 (web-app, waiting" in text
+    assert "- #1 img-1 (web-app, image lane, waiting" in text
 
 
 async def test_slot_next_none_when_empty_and_unavailable_on_an_older_daemon(
@@ -526,8 +589,8 @@ async def test_dashboard_queue_card_renders(hass, aioclient_mock, mock_entry, st
     text = Template(card["content"], hass).async_render()
     assert "[PROJ-41](https://tracker.example/issues/PROJ-41) (heavy slot)" in text
     assert "(overdue)" in text
-    assert "1. [PROJ-42](https://tracker.example/issues/PROJ-42) (web-app, waiting 1 min" in text
-    assert "2. gate-2 (web-app" in text
+    assert "- #1 [PROJ-42](https://tracker.example/issues/PROJ-42) (web-app, waiting 1 min" in text
+    assert "- #2 gate-2 (web-app" in text
     assert "- empty" in text  # the compile queue
 
 

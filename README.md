@@ -10,8 +10,8 @@ engine in [docs/protocol.md](docs/protocol.md).
 
 **Status: it starts in observe mode.** Every `enforce` flag is off by default; the daemon logs `WOULD ...`
 decisions and writes nothing to cgroups, signals nothing and takes no locks until you flip a flag. The
-install, configure, observe and enforce path is in [docs/deployment.md](docs/deployment.md);
-`tools/shadow_compare.py` compares loadgov's `WOULD` decisions with the logs of a loop it replaces.
+install, configure, observe and enforce path is in [docs/deployment.md](docs/deployment.md); updates go through
+`packaging/deploy.sh` (gate evidence, backup, post-check, automatic rollback; same guide, "Deploy pipeline").
 
 ## Development
 
@@ -68,6 +68,11 @@ client shims in `compat/`, and Home Assistant (the integration's options and `se
 | Headroom thresholds of a project, per kind (`impl`, `review`, `gate`, `compile`, `light`, `image`) | TOML `[projects.<name>.kinds.<kind>]` | `load1_max = "nproc"`, `poll_s = 120` |
 | Light lane: small checks run with `loadctl run --kind light --project web-app --label lint -- shellcheck x.sh` under hard CPU, memory and runtime limits | TOML `[light]`, profile `max_light` | `memory_max_mb = 512`, `max_runtime_s = 300` |
 | Image train: beta and release container builds queued with `loadctl image submit --project web-app --label web --channel beta -- make image`, run one at a time in a night window by `loadgov-image-runner.timer`; the owner releases one early with `loadctl image now ID --owner --reason ...` | TOML `[image]` | `window = "00:00-06:00"`, `timezone = "UTC"`, `beta_interval_h = 48`, `max_per_night = 6` |
+| Quiet nights: inside a window all build work, BuildKit builder containers included, shares `max_cores` cores in total (agents cannot raise it); the owner changes it at run time with `loadctl set --quiet-window 23:00-07:00 --quiet-max-cores 2 --owner --reason ...` | TOML `[quiet]` | `enabled = true`, `window = "23:00-07:00"`, `timezone = "UTC"`, `max_cores = 2.0`, `docker = true` |
+| Daytime limits: inside a window the default profile runs on other `max_cores` and `target_cpu_pct` (the owner baseline: agents may tighten, a profile the owner chose is never changed); the owner changes it at run time with `loadctl set --day-max-cores 6 --day-cpu-pct 85 --owner --reason ...` | TOML `[day]` | `enabled = true`, `window = "07:00-23:00"`, `timezone = "UTC"`, `max_cores = 6.0`, `target_cpu_pct = 85` |
+| Concurrent compiles in a day window (1 outside it and in quiet nights; default 1); the owner changes it at run time with `loadctl set --compile-day-width 2 --compile-day-window 07:00-23:00 --owner --reason ...` | TOML `[compile]` | `day_width = 2`, `day_window = "07:00-23:00"`, `timezone = "UTC"` |
+| Concurrent gates or image builds in a day window (1 outside it and in quiet nights; default 1); the second one starts only when free RAM and its slice cap cover its learned peak; the owner changes it at run time with `loadctl set --heavy-day-width 2 --heavy-day-window 07:00-23:00 --owner --reason ...` | TOML `[heavy]` | `day_width = 2`, `day_window = "07:00-23:00"`, `timezone = "UTC"` |
+| When the heavy and compile slots back off to 1 wide (memory pressure always; swap growth and CPU pressure by these thresholds) and how long they stay calm before the day width returns | TOML `[backoff]` | `swap_growth_mb = 512`, `swap_window_s = 300`, `cpu_psi_pct = 40`, `calm_samples = 60` |
 | Memory-guard rule of a project, its container names and the working directory of its agents | TOML `[memguard.projects.<name>]` | `low_mb = 2048`, `containers = '^(ci-|test-)'`, `agent_cwd = "/srv/work/web-app"` (or a list of directories) |
 | Containers that are never paused | TOML `[memguard] deny_containers` | `["*-test-db*", "*-review-*"]` (the default) |
 | Implementer trees of a legacy dispatcher (a snapshot shell and its usage line) | TOML `[memguard] legacy_snapshot` | `{ prefix = "/tmp/dispatcher-snap.", marker = "# Usage: dispatch.sh", project = "web-app" }` |
@@ -93,11 +98,11 @@ client shims in `compat/`, and Home Assistant (the integration's options and `se
 |---|---|
 | `src/loadgov/` | the daemon (`loadgovd`), the CLI (`loadctl`) and the MCP server, standard library only |
 | `compat/` | shell shims that keep older scripts working on top of `loadctl` (optional) |
-| `packaging/` | systemd units, the install script, the example configuration |
+| `packaging/` | systemd units, the install script, the deploy pipeline (`deploy.sh`, docs/deployment.md "Deploy pipeline"), the example configuration |
 | `custom_components/loadgov/` | the Home Assistant integration (HACS layout), with `hacs.json` at the root |
 | `ha/` | Home Assistant package, automations and dashboard drafts, and the integration's tests |
 | `skills/loadgov/` | an agent skill that explains `loadctl` and the MCP tools to coding agents |
-| `tools/` | `shadow_compare.py` (observe-mode comparison), `backstop_sizing.py` |
+| `tools/` | `backstop_sizing.py` |
 | `docs/` | deployment guide, adoption guide for projects, workflows, protocol reference, MCP server, decisions |
 
 ## License

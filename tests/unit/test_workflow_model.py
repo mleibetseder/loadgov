@@ -337,38 +337,44 @@ def test_needs_self_and_unknown():
 # ---- matrix -----------------------------------------------------------------------------------------
 
 
-def test_matrix_product_order():
-    assert expand_matrix({"os": ["a", "b"], "v": [1, 2]}) == [
-        {"os": "a", "v": 1},
-        {"os": "a", "v": 2},
-        {"os": "b", "v": 1},
-        {"os": "b", "v": 2},
-    ]
-    assert expand_matrix(None) == [{}]
-
-
-def test_matrix_exclude_partial_match():
-    got = expand_matrix({"os": ["a", "b"], "v": [1, 2], "exclude": [{"os": "a", "v": 2}, {"v": 9}]})
-    assert got == [{"os": "a", "v": 1}, {"os": "b", "v": 1}, {"os": "b", "v": 2}]
-
-
-def test_matrix_include_extends_matching_and_adds_new():
-    m = {
-        "os": ["a", "b"],
-        "v": [1],
-        "include": [{"os": "a", "extra": "x"}, {"os": "c", "v": 3}, {"v": 1, "all": True}],
-    }
-    assert expand_matrix(m) == [
-        {"os": "a", "v": 1, "extra": "x", "all": True},
-        {"os": "b", "v": 1, "all": True},
-        {"os": "c", "v": 3},
-    ]
-    assert expand_matrix({"include": [{"x": 1}, {"x": 2}]}) == [{"x": 1}, {"x": 2}]
-
-
-def test_matrix_include_does_not_overwrite_original_values():
-    got = expand_matrix({"v": [1, 2], "include": [{"v": 1, "w": "a"}]})
-    assert got == [{"v": 1, "w": "a"}, {"v": 2}]
+@pytest.mark.parametrize(
+    ("matrix", "want"),
+    [
+        (
+            {"os": ["a", "b"], "v": [1, 2]},
+            [{"os": "a", "v": 1}, {"os": "a", "v": 2}, {"os": "b", "v": 1}, {"os": "b", "v": 2}],
+        ),
+        (None, [{}]),
+        (
+            {"os": ["a", "b"], "v": [1, 2], "exclude": [{"os": "a", "v": 2}, {"v": 9}]},
+            [{"os": "a", "v": 1}, {"os": "b", "v": 1}, {"os": "b", "v": 2}],
+        ),
+        (
+            {
+                "os": ["a", "b"],
+                "v": [1],
+                "include": [{"os": "a", "extra": "x"}, {"os": "c", "v": 3}, {"v": 1, "all": True}],
+            },
+            [
+                {"os": "a", "v": 1, "extra": "x", "all": True},
+                {"os": "b", "v": 1, "all": True},
+                {"os": "c", "v": 3},
+            ],
+        ),
+        ({"include": [{"x": 1}, {"x": 2}]}, [{"x": 1}, {"x": 2}]),
+        ({"v": [1, 2], "include": [{"v": 1, "w": "a"}]}, [{"v": 1, "w": "a"}, {"v": 2}]),
+    ],
+    ids=[
+        "product-order",
+        "none",
+        "exclude-partial",
+        "include-extends-and-adds",
+        "include-only",
+        "include-keeps-originals",
+    ],
+)
+def test_expand_matrix(matrix, want):
+    assert expand_matrix(matrix) == want
 
 
 def test_matrix_instances_keys_names_and_continue_on_error():
@@ -665,3 +671,76 @@ def test_total_instances_per_workflow_is_bounded():
     )
     refused("on: push\njobs:\n" + jobs, "more than 1024 job instances")
     assert len(wf("on: push\njobs:\n" + jobs.split("  j4:")[0]).instances) == 1024
+
+
+# ---- summed matrix cap and linear-time token cap (ILM-31) --------------------------------------------
+
+_SURVIVORS_64 = "        exclude:\n" + "".join(
+    f"          - {{{k}: {i}}}\n" for k in ("k0", "k1") for i in range(1, 8)
+)
+
+
+def _jobs_wf(n, keys=4, per=8, extra=""):
+    """n jobs, each with keys**per raw combinations (4 x 8 = 4096) and `extra` matrix text."""
+    vals = ", ".join(str(i) for i in range(per))
+    body = "".join(f"        k{i}: [{vals}]\n" for i in range(keys))
+    return "on: push\njobs:\n" + "".join(
+        f"  j{j}:\n    runs-on: x64\n    strategy:\n      matrix:\n{body}{extra}    steps: [{{run: x}}]\n"
+        for j in range(n)
+    )
+
+
+def test_summed_matrix_cap_is_refused_with_its_location():
+    from loadgov.workflow.model import MATRIX_RAW_TOTAL_MAX
+
+    assert MATRIX_RAW_TOTAL_MAX == 16384
+    e = refused(_jobs_wf(5), "16384", "across all jobs")
+    assert (e.line, e.path) == (42, "jobs.j4.strategy.matrix") and e.col > 0
+
+
+def test_workflow_just_under_the_summed_cap_is_accepted():
+    # 4 jobs x 4096 raw combinations = exactly 16384; 64 survive per job
+    assert len(wf(_jobs_wf(4, extra=_SURVIVORS_64)).instances) == 256
+
+
+def test_many_jobs_with_big_matrices_are_refused_fast():
+    import time
+
+    ex = "        exclude:\n" + "".join(f"          - {{k0: {i}, k1: {i % 8}}}\n" for i in range(100))
+    text = _jobs_wf(280, extra=ex)
+    assert len(text) < 1_000_000
+    t0 = time.monotonic()
+    refused(text, "across all jobs")
+    took = time.monotonic() - t0
+    print(f"280-job summed-cap refusal took {took:.3f} s")
+    assert took < 2.0
+
+
+def test_token_cap_stops_at_257_tokens():
+    ok = " && ".join(["true"] * 128)  # 255 tokens
+    assert len(expr._tokens(ok)) == 255
+    assert len(expr._tokens(ok + " &&")) == 256
+    with pytest.raises(expr.ExprError, match="more than 256 tokens"):
+        expr._tokens(ok + " && true")  # 257th token
+    with pytest.raises(expr.ExprError, match="more than 256 tokens"):
+        expr._tokens("a " * 300 + "@")  # refused on count, before the bad character is reached
+
+
+def test_one_megabyte_expression_is_refused_fast():
+    import time
+
+    for text in ("a && " * 200_000, "a " * 500_000 + "@", "'" + "x" * 1_000_000):
+        t0 = time.monotonic()
+        with pytest.raises(expr.ExprError):
+            expr._tokens(text)
+        took = time.monotonic() - t0
+        print(f"{len(text)}-char expression refusal took {took:.3f} s")
+        assert took < 2.0
+
+
+def test_long_whitespace_runs_tokenise_in_linear_time():
+    import time
+
+    t0 = time.monotonic()
+    assert len(expr._tokens("a" + " " * 1_000_000 + "&& b" + " " * 1_000_000)) == 3
+    assert time.monotonic() - t0 < 2.0

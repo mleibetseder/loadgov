@@ -415,6 +415,73 @@ def test_queue_endpoint(tmp_path):
     run_ui(tmp_path, scenario)
 
 
+EXTRA_STATUS = {
+    **STATUS,
+    "heavy": {
+        "width": 1, "quiet": False, "secret": "x",
+        "day": {"width": 2, "window": "07:00-23:00", "timezone": "UTC", "source": "config", "active": True, "x": 1},
+        "backoff": {"active": True, "reason": "swap growth", "since": "2026-11-26T09:59:00Z", "x": 1},
+    },
+    "compile": {"width": 1, "quiet": True},
+    "quiet": {"enabled": True, "active": False, "window": "23:00-07:00", "timezone": "UTC", "docker": {"builders": ["b"]}},
+    "day": {"enabled": True, "active": True, "applies": True, "window": "07:00-23:00", "timezone": "UTC"},
+    "jobs": [
+        {
+            "kind": "light", "project": "web-app", "label": "lint", "unit": "u.scope", "cgroup": "/x", "pid": 7,
+            "routed": False, "since": "2026-11-26T09:59:00Z", "key": "PROJ-42", "url": "https://t.example/PROJ-42",
+            "expected_s": 40, "eta": None, "overdue": False, "cmdline": "secret --token=x", "env": {"K": "v"},
+        },
+        {"kind": "gate", "project": "web-app", "label": "build", "pid": 8},
+    ],
+}  # fmt: skip
+
+
+def test_queue_forwards_display_blocks_without_internals(tmp_path):
+    async def scenario(port):
+        code, _, body = await http(port, path="/api/queue")
+        q = jget(body)
+        assert code == 200
+        assert q["heavy"]["backoff"] == {
+            "active": True,
+            "reason": "swap growth",
+            "since": "2026-11-26T09:59:00Z",
+        }
+        assert q["heavy"]["day"]["width"] == 2 and "x" not in q["heavy"]["day"] and "secret" not in q["heavy"]
+        assert q["compile"] == {"width": 1, "quiet": True}
+        assert q["quiet"]["window"] == "23:00-07:00" and "docker" not in q["quiet"]
+        assert q["day"]["applies"] is True
+        (job,) = q["jobs"]  # light jobs only
+        assert job["project"] == "web-app" and job["key"] == "PROJ-42" and job["expected_s"] == 40
+        for banned in ("cmdline", "env", "pid", "unit", "cgroup", "routed"):
+            assert banned not in job
+        assert "secret" not in json.dumps(q) and "--token" not in json.dumps(q)
+
+    run_ui(tmp_path, scenario, daemon=FakeDaemon({"ok": True, "status": EXTRA_STATUS}))
+
+
+def test_queue_never_forwards_an_object_under_an_allowed_scalar_key(tmp_path):
+    status = {
+        **STATUS,
+        "heavy": {"width": {"deep": "x"}, "quiet": True, "day": {"width": [1], "window": "07:00-23:00"}},
+        "jobs": [{"kind": "light", "project": {"p": 1}, "label": "lint"}],
+    }
+
+    async def scenario(port):
+        q = jget((await http(port, path="/api/queue"))[2])
+        assert q["heavy"] == {"quiet": True, "day": {"window": "07:00-23:00"}}
+        assert q["jobs"] == [{"kind": "light", "label": "lint"}]
+
+    run_ui(tmp_path, scenario, daemon=FakeDaemon({"ok": True, "status": status}))
+
+
+def test_queue_leaves_the_blocks_out_when_the_status_has_none(tmp_path):
+    async def scenario(port):
+        q = jget((await http(port, path="/api/queue"))[2])
+        assert not {"heavy", "compile", "quiet", "day", "jobs"} & set(q)
+
+    run_ui(tmp_path, scenario)
+
+
 def test_queue_while_the_daemon_has_no_sample_is_503(tmp_path):
     d = FakeDaemon({"ok": False, "error": "starting", "message": "no sample yet"})
 

@@ -99,7 +99,7 @@ def test_caps_use_nesting_correct_unit_names_and_one_project_call_per_tick(tmp_p
     assert len(r.systemd.calls) == 3  # not again while the files hold the values
     st = r.rt.status()["projects"]
     assert st["beta-web"] == {"unit": BETA_WEB, "cap_mb": 6144, "high_mb": 5529, "capped_mb": None,
-                                    "usage_mb": 100, "shmem_mb": 0, "file_mb": 0, "applied": True}  # fmt: skip
+                                    "usage_mb": 100, "shmem_mb": 0, "file_mb": 0, "swap_mb": None, "applied": True}  # fmt: skip
     assert json.load(open(r.rt.marker))["projects"] == {BETA_WEB: None, BETA: None}
     r.put(amb, "memory.max", "max")  # systemd re-realized it without the property
     r.rt.tick()
@@ -281,7 +281,163 @@ def test_status_line_shows_the_shmem_share_above_the_threshold(tmp_path, fake_ho
     assert "backstop projects: alpha shmem 2048 MB" in text
 
 
+# ---- swapped-out tmpfs and swap use (ILM-54) ------------------------------------------------------
+
+
+def swap_rig(
+    tmp_path, shmem_mb, swap_mb, procs="", bw_swap_mb=None, bw_max_mb=None, unit="build-work-alpha.slice"
+):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    r = Rig(tmp_path, BackstopConfig())
+    d = project(r, unit, stat=f"anon 0\nfile 0\nshmem {shmem_mb * MIB}")
+    r.put(d, "memory.swap.current", swap_mb * MIB)
+    s = d / "loadgov-test-x-1.scope"
+    s.mkdir()
+    r.put(s, "cgroup.procs", procs)
+    r.put(r.slice, "cgroup.procs", "")
+    r.put(r.slice, "memory.stat", f"file 0\nshmem {shmem_mb * MIB}")
+    r.put(r.slice, "memory.swap.current", (swap_mb if bw_swap_mb is None else bw_swap_mb) * MIB)
+    if bw_max_mb is not None:
+        r.put(r.slice, "memory.swap.max", bw_max_mb * MIB)
+    return r
+
+
+def fire(r, minutes=5):
+    r.rt.tick()
+    r.t[0] += minutes * 60
+    r.rt.tick()
+
+
+def test_a_swapped_only_leak_alerts_and_says_which_part_is_swapped(tmp_path):
+    r = swap_rig(tmp_path, shmem_mb=1, swap_mb=336 + 1024)
+    fire(r)
+    assert [k for k, _ in r.events] == ["backstop_leak"]
+    p = r.events[0][1]
+    assert p["key"] == "backstop_leak:build-work-alpha.slice"
+    assert "1 MB resident, 1360 MB swapped out" in p["message"] and "nothing was deleted" in p["message"]
+    assert r.systemd.calls == [] and r.audits[-1]["result"] == "leak"  # read-only
+
+
+def test_resident_plus_swapped_cross_the_threshold_together(tmp_path):
+    r = swap_rig(tmp_path, shmem_mb=700, swap_mb=400)  # each below 1024, together above
+    fire(r)
+    assert [k for k, _ in r.events] == ["backstop_leak"]
+    assert "700 MB resident, 400 MB swapped out" in r.events[0][1]["message"]
+    r2 = swap_rig(tmp_path / "b", shmem_mb=500, swap_mb=500)  # together at 1000: below
+    fire(r2)
+    assert r2.events == []
+
+
+def test_a_slice_with_processes_and_swap_does_not_alert(tmp_path):
+    r = swap_rig(tmp_path, shmem_mb=1, swap_mb=4000, procs="4242")
+    fire(r, 10)
+    assert r.events == []
+
+
+def test_status_shows_swap_use_against_swap_max_and_the_top_slices(tmp_path):
+    r = swap_rig(tmp_path, shmem_mb=1, swap_mb=336, bw_swap_mb=2900, bw_max_mb=3000)
+    r.rt.tick()  # reads the cgroup tree
+    st = r.rt.status()
+    assert (st["swap_used_mb"], st["swap_max_mb"]) == (2900, 3000)
+    assert st["swap_top"] == [{"unit": "build-work-alpha.slice", "swap_mb": 336}]
+    assert st["projects"]["alpha"]["swap_mb"] == 336
+
+
+def test_the_nested_slice_swap_is_not_counted_twice_in_the_top(tmp_path):
+    r = swap_rig(tmp_path, shmem_mb=1, swap_mb=500)  # alpha holds 500 in total
+    d = project(r, "build-work-alpha-web.slice")
+    r.put(d, "memory.swap.current", 300 * MIB)  # 300 of them in its child
+    assert r.rt.status()["swap_top"] == []  # the tree is read on the tick
+    r.rt.tick()
+    assert r.rt.status()["swap_top"] == [
+        {"unit": "build-work-alpha-web.slice", "swap_mb": 300},
+        {"unit": "build-work-alpha.slice", "swap_mb": 200},
+    ]
+
+
+def swap_status(tmp_path, fake_host, **kw):
+    from test_loadctl import status as base_status
+
+    from loadgov.protocol import validate_status
+
+    r = swap_rig(tmp_path, shmem_mb=1, swap_mb=336, **kw)
+    r.rt.tick()
+    st = base_status(fake_host("calm"))
+    st["backstop"] = r.rt.status()
+    assert [e for e in validate_status(st) if e.startswith("backstop")] == []
+    return st
+
+
+def test_loadctl_warns_above_80_percent_of_swap_max_naming_the_top_slices(tmp_path, fake_host):
+    from loadgov.cli import loadctl
+
+    st = swap_status(tmp_path, fake_host, bw_swap_mb=2900, bw_max_mb=3000)
+    assert "SWAP 2900/3000 MB (96 %) held by build-work-alpha.slice 336 MB" in loadctl.format_status(st)
+
+
+def test_loadctl_has_no_swap_warning_at_or_below_80_percent_or_without_a_max(tmp_path, fake_host):
+    from loadgov.cli import loadctl
+
+    st = swap_status(tmp_path / "a", fake_host, bw_swap_mb=800, bw_max_mb=1000)  # exactly 80 %
+    assert "SWAP" not in loadctl.format_status(st)
+    st = swap_status(tmp_path / "b", fake_host, bw_swap_mb=2900)  # swap.max is `max`
+    assert st["backstop"]["swap_max_mb"] is None and "SWAP" not in loadctl.format_status(st)
+
+
+def test_the_swap_alert_fires_once_after_the_minutes_and_ends_with_the_episode(tmp_path):
+    r = swap_rig(tmp_path, shmem_mb=1, swap_mb=336, bw_swap_mb=900, bw_max_mb=1000)
+    r.rt.tick()
+    r.t[0] += 4 * 60
+    r.rt.tick()
+    assert [k for k, _ in r.events if k == "backstop_swap"] == []
+    r.t[0] += 60
+    r.rt.tick()
+    swaps = [p for k, p in r.events if k == "backstop_swap"]
+    assert len(swaps) == 1 and swaps[0]["key"] == "backstop_swap"
+    assert (
+        "900 of 1000 MB (90 %)" in swaps[0]["message"]
+        and "build-work-alpha.slice 336 MB" in swaps[0]["message"]
+    )
+    assert r.audits[-1]["result"] == "swap" and r.systemd.calls == []  # read-only
+    r.t[0] += 600
+    r.rt.tick()
+    assert len([k for k, _ in r.events if k == "backstop_swap"]) == 1  # once per episode
+    r.put(r.slice, "memory.swap.current", 100 * MIB)  # back below: the episode ends
+    r.rt.tick()
+    r.put(r.slice, "memory.swap.current", 900 * MIB)
+    fire(r)
+    assert len([k for k, _ in r.events if k == "backstop_swap"]) == 2
+
+
+def test_a_dip_below_80_percent_restarts_the_swap_alert_timer(tmp_path):
+    r = swap_rig(tmp_path, shmem_mb=1, swap_mb=336, bw_swap_mb=900, bw_max_mb=1000)
+    r.rt.tick()
+    r.t[0] += 4 * 60
+    r.put(r.slice, "memory.swap.current", 100 * MIB)
+    r.rt.tick()
+    r.put(r.slice, "memory.swap.current", 900 * MIB)
+    r.t[0] += 60
+    r.rt.tick()
+    r.t[0] += 4 * 60
+    r.rt.tick()
+    assert [k for k, _ in r.events if k == "backstop_swap"] == []
+
+
 # ---- tmpfs leftovers ------------------------------------------------------------------------------
+
+
+class StepClock:
+    """The scan's step-budget clock: every reading costs ENTRY_S (the measured rate, about 2,200 entries
+    per 11 ms), so a step covers the same entries on any host."""
+
+    ENTRY_S = 0.005 / 1000
+
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        self.t += self.ENTRY_S
+        return self.t
 
 
 def tmpfs_rig(tmp_path, report_mb=1):
@@ -293,6 +449,7 @@ def tmpfs_rig(tmp_path, report_mb=1):
     (mnt / "tmp").mkdir(parents=True)
     (mnt / "run" / "user 1000").mkdir(parents=True)
     r.rt = r.runtime(r.rt.cfg, r.systemd, mount_root=str(mnt))
+    r.rt.scan.mono = StepClock()  # the step budget runs on a fake clock: the same on any host
     return r, mnt / "tmp"
 
 
@@ -533,3 +690,244 @@ def test_an_unreadable_marker_rolls_back_build_work_only_and_stays_until_that_su
     off.tick()
     assert r.systemd.calls == [undo, undo] and r.read(r.slice, "memory.max") == "max"
     assert not os.path.exists(off.marker) and r.audits[-1]["result"] == "rollback"
+
+
+# ---- swap episode: grouped tmpfs leftovers (ILM-62) -----------------------------------------------
+
+
+def swap_tmp_rig(tmp_path, procs="1234"):
+    """A swap episode (90 % of swap.max) in a slice with a live process, over a fake /tmp."""
+    r = swap_rig(tmp_path / "s", shmem_mb=1, swap_mb=336, procs=procs, bw_swap_mb=900, bw_max_mb=1000)
+    (tmp_path / "s" / "proc" / "self" / "mounts").write_text("tmpfs /tmp tmpfs rw 0 0\n")
+    mnt = tmp_path / "mnt"
+    (mnt / "tmp").mkdir(parents=True)
+    r.rt = r.runtime(r.rt.cfg, r.systemd, mount_root=str(mnt))
+    r.rt.scan.mono = StepClock()  # the step budget runs on a fake clock: the same on any host
+    return r, mnt / "tmp"
+
+
+def swap_events(r):
+    return [p for k, p in r.events if k == "backstop_swap"]
+
+
+def settle(r, ticks=40):
+    for _ in range(ticks):
+        r.rt.tick()
+
+
+def test_group_name_strips_a_random_suffix():
+    names = ["tmpab12cd34", "tmp9z8y7x6w", "tmp.Xk3j2h1g", "pytest-of-root", "pytest-12", "cache", "build42"]
+    assert [leftovers.group_name(n) for n in names] == [
+        "tmp*", "tmp*", "tmp.*", "pytest-*", "pytest-*", "cache", "build*",
+    ]  # fmt: skip
+
+
+def test_the_tempfile_alphabet_with_an_underscore_stays_in_one_group():
+    names = ["tmpab_cd12", "tmp_abc1234", "tmp__abcdef", "tmpab_cd12.txt", "tmp12345678"]
+    assert {leftovers.group_name(n) for n in names} == {"tmp*"}
+    assert leftovers.group_name("tmp.ab_cd12") == "tmp.*"  # the shell mktemp form keeps its separator
+    assert leftovers.group_name("tmp-foo") == "tmp-*"
+
+
+def test_the_swap_alert_names_grouped_tmp_leftovers_while_the_slice_has_a_live_process(tmp_path):
+    r, tmp = swap_tmp_rig(tmp_path)
+    t = r.t[0]
+    for i in range(30):  # many small random-suffix dirs: none is near leftover_report_mb
+        fill(tmp / f"tmp{i:02d}ab12cd", 1, t - 86400 * (2 + i % 3))
+    fill(tmp / "tmpzz9y8x7w", 1, t - 86400 * 9)
+    fill(tmp / "other", 3, t - 50)
+    r.rt.tick()  # the episode starts: the scan starts with it
+    settle(r)
+    r.t[0] += 5 * 60
+    r.rt.tick()
+    (alert,) = swap_events(r)
+    assert (
+        "31 dirs, 0 files tmp* in /tmp, 31 MB" in alert["message"]
+        and "1 dirs, 0 files other in /tmp, 3 MB" in alert["message"]
+    )
+    assert "oldest" in alert["message"] and "nothing was changed" in alert["message"]
+    assert "build-work-alpha.slice 336 MB" in alert["message"]  # a live process: still named
+    audit = r.audits[-1]
+    assert audit["result"] == "swap" and audit["reason"] == alert["message"]
+    st = r.rt.status()["swap_leftovers"]
+    assert [(g["pattern"], g["dirs"], g["mb"], g["oldest"], g["partial"]) for g in st] == [
+        ("tmp*", 31, 31, "2025-11-01", False),
+        ("other", 1, 3, "2025-11-10", False),
+    ]  # fmt: skip
+    assert audit["swap_leftovers"] == st
+    assert "project" not in str(st) and "candidates" not in str(st)  # no attribution
+
+
+def test_at_most_five_groups_are_named(tmp_path):
+    r, tmp = swap_tmp_rig(tmp_path)
+    t = r.t[0]
+    for i in range(8):
+        fill(tmp / f"grp{chr(97 + i)}.zz", i + 1, t - 100)  # eight patterns with 1..8 MB
+    r.rt.tick()
+    settle(r)
+    r.t[0] += 5 * 60
+    r.rt.tick()
+    st = r.rt.status()["swap_leftovers"]
+    assert [g["mb"] for g in st] == [8, 7, 6, 5, 4]
+    assert swap_events(r)[0]["message"].count(" files ") == 5
+
+
+def test_the_walk_cap_is_reported_as_partial(tmp_path, monkeypatch):
+    monkeypatch.setattr(leftovers, "MAX_SCAN_ENTRIES", 10)
+    monkeypatch.setattr(leftovers, "ENTRIES_PER_STEP", 8)
+    r, tmp = swap_tmp_rig(tmp_path)
+    for i in range(40):
+        (tmp / f"tmp{i:02d}xyz123").mkdir()
+    r.rt.tick()
+    settle(r)
+    r.t[0] += 5 * 60
+    r.rt.tick()
+    st = r.rt.status()["swap_leftovers"]
+    assert st and all(g["partial"] for g in st) and st[0]["dirs"] < 40
+    assert "(partial)" in swap_events(r)[0]["message"]
+
+
+def test_the_time_cap_is_reported_as_partial(tmp_path, monkeypatch):
+    monkeypatch.setattr(leftovers, "MAX_SCAN_S", 60.0)
+    monkeypatch.setattr(leftovers, "DIRS_PER_STEP", 1)
+    r, tmp = swap_tmp_rig(tmp_path)
+    for i in range(5):
+        (tmp / f"tmp{i}abcdefg").mkdir()
+    r.rt.tick()  # one directory per step: the scan is still running when the alert is due
+    r.t[0] += 5 * 60
+    r.rt.tick()
+    r.rt.tick()
+    r.rt.tick()
+    assert "partial" in swap_events(r)[0]["message"]
+    assert r.rt.status()["swap_leftovers"] == []  # cut before anything was counted
+
+
+def test_no_swap_leftovers_without_an_episode_and_nothing_is_deleted(tmp_path):
+    r, tmp = swap_tmp_rig(tmp_path)
+    fill(tmp / "tmpabc12345", 2, r.t[0] - 100)
+    r.put(r.slice, "memory.swap.current", 100 * MIB)  # below 80 %
+    r.rt.tick()
+    settle(r)
+    assert r.rt.status()["swap_leftovers"] == [] and swap_events(r) == []
+    r.put(r.slice, "memory.swap.current", 900 * MIB)
+    r.rt.tick()
+    settle(r)
+    r.t[0] += 5 * 60
+    r.rt.tick()
+    assert r.rt.status()["swap_leftovers"][0]["dirs"] == 1
+    assert (tmp / "tmpabc12345" / "blob").exists() and r.systemd.calls == []  # read-only
+
+
+# ---- the measured case: 11,100 small top-level directories at the shipped constants ----------------
+
+TICK_S = 5  # Daemon.tick period
+
+
+def big_tmp(tmp, n, t):
+    for i in range(n):
+        d = tmp / f"tmp{i:05d}_{i % 7}a"  # `_` inside the random part, as tempfile produces
+        d.mkdir()
+        (d / "f").write_bytes(b"x" * 1024)
+        os.utime(d, (t - 86400 * 2, t - 86400 * 2))
+    (tmp / "tmpfileab_12").write_bytes(b"x" * 4096)  # a leaked mkstemp file
+    (tmp / "tmplink").symlink_to(tmp)  # not counted as a file
+    os.mkfifo(tmp / "tmpfifo_12")  # nor this
+
+
+def run_ticks(r, until, limit=400):
+    for i in range(limit):
+        if until():
+            return i
+        r.t[0] += TICK_S
+        r.rt.tick()
+    raise AssertionError("not reached within the tick limit")
+
+
+def test_the_alert_names_this_episodes_finished_scan_of_3000_dirs(tmp_path):
+    r, tmp = swap_tmp_rig(tmp_path)
+    big_tmp(tmp, 3_000, r.t[0])
+    run_ticks(r, lambda: swap_events(r))
+    msg = swap_events(r)[0]["message"]
+    assert "3000 dirs, 1 files tmp* in /tmp" in msg and "(partial)" not in msg
+    st = r.rt.status()
+    assert st["swap_leftovers"][0]["dirs"] == 3_000 and st["swap_leftovers"][0]["partial"] is False
+    assert st["swap_leftovers_scan"] not in (None, "running")  # a finished-at timestamp
+    assert st["leftovers_partial"] is False
+    assert r.t[0] - 1_762_800_000.0 < (5 + 2) * 60  # not later than the alert wait allows
+
+
+def test_a_cut_scan_is_named_partial_by_the_alert_and_marks_the_directory_report(tmp_path, monkeypatch):
+    monkeypatch.setattr(leftovers, "MAX_SCAN_S", 10.0)  # proportional: two ticks of the real 600 s
+    monkeypatch.setattr(leftovers, "STEP_BUDGET_S", 0.0005)  # so that the scan spans more than two ticks
+    r, tmp = swap_tmp_rig(tmp_path)
+    big_tmp(tmp, 3_000, r.t[0])
+    run_ticks(r, lambda: swap_events(r))
+    assert "(partial)" in swap_events(r)[0]["message"]
+    st = r.rt.status()
+    assert st["leftovers_partial"] is True and all(g["partial"] for g in st["swap_leftovers"])
+
+
+def test_before_the_episodes_scan_is_done_the_status_says_running_and_names_no_old_groups(
+    tmp_path, monkeypatch
+):
+    r, tmp = swap_tmp_rig(tmp_path)
+    big_tmp(tmp, 20, r.t[0])
+    r.put(r.slice, "memory.swap.current", 100 * MIB)  # below 80 %: no episode
+    r.rt.scan.trigger()
+    settle(r, 3)  # a scan from before the episode finishes
+    assert r.rt.scan.groups and r.rt.status()["swap_leftovers"] == []
+    assert r.rt.status()["swap_leftovers_scan"] is None
+    monkeypatch.setattr(leftovers, "DIRS_PER_STEP", 1)  # the episode's scan spans several ticks
+    r.put(r.slice, "memory.swap.current", 900 * MIB)
+    r.rt.tick()
+    st = r.rt.status()
+    assert st["swap_leftovers"] == [] and st["swap_leftovers_scan"] == "running"  # not the old result
+    run_ticks(r, lambda: r.rt.status()["swap_leftovers_scan"] != "running")
+    st = r.rt.status()
+    assert st["swap_leftovers"][0]["dirs"] == 20 and st["swap_leftovers_scan"].startswith("20")
+
+
+def leaked_tree(tmp, n):
+    """The real shape of a leaked /tmp dir: ~8 subdirectories (two of them nested once), ~17 entries."""
+    for i in range(n):
+        d = tmp / f"tmp{i:05d}"
+        for k in range(8):
+            (d / f"sub{k}").mkdir(parents=True)
+            if k < 2:
+                (d / f"sub{k}" / "deep").mkdir()
+        for k in range(9):
+            (d / f"file{k}").write_bytes(b"x")
+
+
+def test_a_scan_of_the_real_tree_shape_finishes_inside_the_scan_cap_at_the_5s_tick(tmp_path, monkeypatch):
+    n = 700  # a 17th of the measured 12,135 dirs (about 14k entries), so the cap is a 17th of 600 s too
+    monkeypatch.setattr(leftovers, "MAX_SCAN_S", 600.0 * n / 12_135)
+    r, tmp = tmpfs_rig(tmp_path, report_mb=256)
+    leaked_tree(tmp, n)
+    scan = r.rt.scan
+    scan.trigger()
+    steps = 0
+    while not scan.step():
+        r.t[0] += TICK_S  # the fake clock: one daemon tick per step
+        steps += 1
+        assert steps < 200
+    assert scan.cut is False and scan.groups_cut is False
+    assert scan.groups[0]["pattern"] == "tmp*" and scan.groups[0]["dirs"] == n
+    assert steps * TICK_S < leftovers.MAX_SCAN_S  # finished by the proportional cap, with room
+    assert steps > 1  # the time budget (not the ceilings) ends the steps
+    assert steps * (12_135 / n) * TICK_S < 600.0  # the same ratio at the measured 12,135 dirs
+
+
+def test_a_finished_scan_with_a_too_deep_directory_is_a_lower_bound_not_partial(tmp_path):
+    r, tmp = swap_tmp_rig(tmp_path)
+    deep = tmp / "tmpab12cd34" / "a" / "b" / "c" / "d" / "e"  # deeper than MAX_DEPTH (4)
+    deep.mkdir(parents=True)
+    (deep / "f").write_bytes(b"x" * MIB)
+    fill(tmp / "tmpzz99yy88", 1, r.t[0] - 100)
+    run_ticks(r, lambda: swap_events(r))
+    (g,) = r.rt.status()["swap_leftovers"]
+    assert g["dirs"] == 2 and g["partial"] is False and g["size_lower_bound"] is True
+    msg = swap_events(r)[0]["message"]
+    assert ">= " in msg and "(partial)" not in msg
+    assert r.rt.status()["leftovers_partial"] is False  # the directory report: depth alone is no cut
+    assert r.rt.scan.cut is False and r.rt.scan.groups_cut is False

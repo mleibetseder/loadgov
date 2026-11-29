@@ -40,6 +40,8 @@ HOOK_KINDS = {  # emit_event kind -> (level, title, actions)
     "backstop_cap": ("warning", "Memory backstop capped above its target", []),
     "backstop_oom": ("critical", "OOM kill in a project slice", []),  # key `backstop_oom:<project>`
     "backstop_leak": ("warning", "Memory held by a slice with no processes", []),  # `backstop_leak:<unit>`
+    "backstop_swap": ("warning", "build-work.slice swap is nearly used up", []),
+    "slot_backoff": ("warning", "Slot width backed off: host under pressure", []),  # once per episode
     "stray": ("warning", "Stray process", []),  # key `stray:<pid>` (payload `key`), actions from the payload
 }
 ACTIONS = {

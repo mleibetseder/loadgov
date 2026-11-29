@@ -309,7 +309,8 @@ def build_server(tools: Tools | None = None):
     ) -> dict:
         """Change the profile or single limits as an agent. Lowering is always accepted (default TTL
         2 h, max 12 h). Raising is refused (`refused: true`, `restrictedBy`, the owner's reason) while a
-        human restriction is active: report that to the user and do not retry. `reason` is required."""
+        human restriction is active, and above the quiet-hours cap (`restrictedBy: "system"`): report
+        that to the user and do not retry. `reason` is required."""
         return await asyncio.to_thread(
             t.set_limits,
             reason,

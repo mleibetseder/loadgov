@@ -140,22 +140,25 @@ def done(d, job, code=0, pid=RUNNER, **kw):
 # ---- window math ----------------------------------------------------------------------------------
 
 
-def test_default_window_in_and_out():
-    cfg = ImageConfig()
-    assert window_state(cfg, ts("2025-11-11 00:00"))[0] is True
-    assert window_state(cfg, ts("2025-11-11 05:59"))[0] is True
-    inside, start, end, nxt = window_state(cfg, ts("2025-11-11 06:00"))
-    assert (inside, start, end) == (False, None, None) and nxt == ts("2025-11-12 00:00")
-    assert window_state(cfg, NIGHT)[1:3] == (ts("2025-11-11 00:00"), ts("2025-11-11 06:00"))
-
-
-def test_window_crossing_midnight():
-    cfg = ImageConfig(window="22:00-02:00")
-    for t in ("2025-11-10 23:30", "2025-11-11 01:59"):
-        inside, start, end, _ = window_state(cfg, ts(t))
-        assert inside and (start, end) == (ts("2025-11-10 22:00"), ts("2025-11-11 02:00"))
-    inside, _, _, nxt = window_state(cfg, ts("2025-11-11 03:00"))
-    assert not inside and nxt == ts("2025-11-11 22:00")
+@pytest.mark.parametrize(
+    ("window", "t", "inside", "start", "end", "nxt"),
+    [
+        (None, "2025-11-11 00:00", True, "2025-11-11 00:00", "2025-11-11 06:00", None),
+        (None, "2025-11-11 05:59", True, "2025-11-11 00:00", "2025-11-11 06:00", None),
+        (None, "2025-11-11 06:00", False, None, None, "2025-11-12 00:00"),
+        ("22:00-02:00", "2025-11-10 23:30", True, "2025-11-10 22:00", "2025-11-11 02:00", None),
+        ("22:00-02:00", "2025-11-11 01:59", True, "2025-11-10 22:00", "2025-11-11 02:00", None),
+        ("22:00-02:00", "2025-11-11 03:00", False, None, None, "2025-11-11 22:00"),
+    ],
+)
+def test_window_state_default_and_crossing_midnight(window, t, inside, start, end, nxt):
+    cfg = ImageConfig(window=window) if window else ImageConfig()
+    got_inside, got_start, got_end, got_next = window_state(cfg, ts(t))
+    assert got_inside is inside
+    if inside:
+        assert (got_start, got_end) == (ts(start), ts(end))
+    else:
+        assert (got_start, got_end) == (None, None) and got_next == ts(nxt)
 
 
 def test_window_follows_wall_clock_across_dst():

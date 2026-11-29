@@ -35,6 +35,23 @@ limit. On 76 stderr says `LIGHT_OVERRUN <label>: runtime 600 s exceeded` (or `me
 76 as a failed check, not a flake: either the check is not light (move it to `gate`) or it needs splitting. Three
 overruns of a project within 24 hours raise the alert `light_overrun:<project>`.
 
+**Your gate may run in the light lane.** When the site turns on `[light] route_gates`, `loadctl run --kind gate`
+runs a gate as a light job once its history is small: at least 5 complete runs (passed or failed) whose p90 memory
+peak is under 700 MB and p90 runtime under 6 minutes (the site's `route_max_mb`, `route_max_s`,
+`route_min_samples`). stderr says `ROUTED_LIGHT <label>`. What that means for the project:
+
+- The gate gets the light limits (1 core, 1 GB, no swap, 10 minutes). If it overruns, `loadctl` prints
+  `ROUTED_GATE_RETRY <label>` and runs it **once more as a real gate**; the exit code you see is the real gate's, and
+  the label is never routed again until the owner runs `loadctl route clear`. So a gate must be safe to run twice
+  (start from a clean state). The retry joins the heavy queue at the back, so it waits behind what is queued. A gate
+  that is not safe to run twice: ask the owner to run `loadctl route block --project P --label L --owner --reason R`
+  or to list `"project:label"` in `[light] route_never`.
+- Only `--kind gate` with the default headroom wait is routed; `compile`, `image` and `impl` never are, nor is a gate
+  inside another governed job, a gate with `--floor-mb` or `--headroom level|none`, or anything in a quiet night.
+- A gate that starts containers (`docker compose`, testcontainers, `docker build`) is never routed: its containers run
+  outside the light limits, and the history records Docker CPU for it.
+- Use a stable `--label` per gate: the history is per `(project, label)`, a new label starts without any.
+
 **Splitting a slow check suite.** A suite that does not fit in 10 minutes or 1 GB is not one light job. Split it
 by what each part needs:
 
@@ -75,6 +92,16 @@ loadctl image submit --project web-app --label web-app-1.4.0 --channel beta --ke
 - Submitting prints the job id, its position and the planned start (`loadctl image list` also shows the
   finish, which stays unknown until the project has finished image jobs to take a median from).
 - Jobs run one at a time, in submission order. At most `max_per_night` jobs (default 6) start per window.
+
+**Build through a docker-container builder.** The image window usually falls inside the host's quiet nights
+(`[quiet]`, docs/protocol.md "Quiet nights"), when all build work shares a few cores. The daemon can cap BuildKit
+only when it runs in a builder container (the `docker-container` buildx driver, a `buildx_buildkit_*`
+container), and only with `[quiet] docker = true` and `[governor] enforce` on. Builds of the default `docker`
+driver run inside dockerd and stay uncapped (`loadctl status --json`: `quiet.docker.uncapped`). So the build
+command a project submits uses its own docker-container builder, e.g. once
+`docker buildx create --name web-app-builder --driver docker-container` and then
+`docker buildx build --builder web-app-builder --push ...` (or `--load` for a local image), never plain
+`docker build`. Without `--push` or `--load` a docker-container build keeps its result only in the builder's cache.
 
 **What happens after 06:00.** No new job starts after the window ends. A job that is already running runs to its
 end; past `max_runtime_min` (default 90) it raises the warning `image_overrun:<project>`, but it is never
@@ -126,7 +153,26 @@ A container build started by hand outside the window (`docker build`, `docker bu
 `docker compose build`, `buildctl build`) raises the warning `image_out_of_window`; builds the runner started are
 exempt.
 
-## 3. Adoption checks
+## 3. The job TMPDIR
+
+**What changes for projects (ILM-63).** From this release every job started with `loadctl run` (all kinds) runs with
+its own private temporary directory: `TMPDIR`, `TMP` and `TEMP` point at a fresh directory (mode 0700) under
+`<system temp dir>/loadgov-jobs/` (the directory is named `j` and 12 hex characters, for example
+`/tmp/loadgov-jobs/jf30edfd02ba6`, 31 characters), and `loadctl` removes exactly that directory when the job ends, whatever the
+exit code. Tests that call `mkdtemp()` and never clean up no longer fill the shared tmpfs. Nothing to change in
+a project that uses the standard temp APIs (`tempfile`, `os.tmpdir()`, `mktemp`). Two things to check: a script
+that hard-codes `/tmp` is not covered, so use `$TMPDIR`; and anything that must outlive the job (a cache, a build
+artifact, a log you want to read afterwards) must not live in `$TMPDIR`: it is gone when the job ends. A
+`loadctl run` inside another governed job keeps the outer job's `TMPDIR`. If `loadctl` cannot remove or check
+a directory, the job's `job_end` audit line says `tmpdir_left` with the reason and `loadctl` prints
+`TMPDIR_LEFT` on stderr. A project that cannot adopt this yet asks the owner for `[projects.<name>] job_tmpdir = false`.
+Keep socket paths short: a Unix socket path is limited to 107 bytes, and `$TMPDIR` already uses about 31 of
+them, so a test that binds a socket below it (pytest's `tmp_path` adds `pytest-of-<user>/pytest-N/<test name>`)
+must keep the rest of the path well under 70 characters, for example a short socket file name directly in the
+test's temp directory.
+Details: docs/protocol.md "Job TMPDIR".
+
+## 4. Adoption checks
 
 Run these once per project after wiring the scripts. Each is harmless and finishes in seconds.
 
@@ -161,10 +207,11 @@ Use the `release` channel for the probe: a `beta` probe would use up the project
 - [ ] The release script submits image builds with `loadctl image submit` and does not build them in place.
 - [ ] The build script sets its own environment, loads its own credentials and works with only the allowlisted
       variables.
+- [ ] Tests and scripts use `$TMPDIR` (or the standard temp API), never a hard-coded `/tmp`, and keep nothing in it that must outlive the job.
 - [ ] The submit and cancel probes work, and the script handles exit 4 (a beta inside the interval) by reporting
       `next_allowed` instead of retrying in a loop.
 
-## 4. REST clients: one token each, read scope for readers
+## 5. REST clients: one token each, read scope for readers
 
 A service that only needs to look (a fleet or pipeline service reading this host's workflow runs, a dashboard)
 gets its own token with `scope=read`, never the owner token that Home Assistant uses. A read token may call

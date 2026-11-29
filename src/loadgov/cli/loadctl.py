@@ -91,6 +91,28 @@ def _n(v, fmt: str = "g") -> str:
     return "-" if v is None else format(v, fmt)
 
 
+def format_light_route(rt: dict | None) -> list[str]:
+    """The gate routing lines under `light` in `loadctl status` (ILM-59): the rule and counts when it is on,
+    and every never-route label (also when it was turned off since)."""
+    rt = rt or {}
+    lines = []
+    if rt.get("enabled"):
+        lines.append(
+            f"        gate routing on: p90 <= {rt['max_mb']} MB, {rt['max_s']} s over {rt['min_samples']}+ "
+            f"endings; routed {rt['routed']}, kept {rt['kept']}, retried {rt['retried']}, "
+            f"{rt['running']} running"
+        )
+    lines.extend(
+        f"        never routed: {b['project']} {b['label']} since {b['since']}" for b in rt.get("blocked", [])
+    )
+    return lines
+
+
+def job_kind(r: dict) -> str:
+    """The kind of a job as shown: a gate the daemon routed into the light lane says so (ILM-59)."""
+    return "light (routed gate)" if r.get("routed") else r["kind"]
+
+
 def format_job_eta(r: dict) -> str:
     if r.get("overdue"):
         return " overdue"
@@ -101,7 +123,7 @@ def format_jobs(rows: list) -> str:
     if not rows:
         return "no jobs running"
     return "\n".join(
-        f"{r['project']} {r['kind']} {r.get('key') or r['label']} pid {r['pid']} since {r['since']}"
+        f"{r['project']} {job_kind(r)} {r.get('key') or r['label']} pid {r['pid']} since {r['since']}"
         + format_job_eta(r)
         for r in rows
     )
@@ -165,6 +187,16 @@ def format_shmem(bs: dict) -> str:
     """`, shmem N MB in build-work.slice` once the shmem share exceeds `leak_alert_mb`, else ''."""
     over = (bs.get("shmem_mb") or 0) > bs.get("leak_alert_mb", 1024)
     return f", shmem {bs['shmem_mb']} MB in build-work.slice" if over else ""
+
+
+def format_swap_warning(bs: dict) -> str:
+    """`, SWAP 2900/3000 MB (96 %) held by a 2000 MB, b 336 MB` above 80 % of build-work.slice's swap.max,
+    else ''. An older daemon has no swap fields."""
+    used, mx = bs.get("swap_used_mb"), bs.get("swap_max_mb")
+    if not mx or used is None or used * 100 <= mx * 80:
+        return ""
+    top = ", ".join(f"{t['unit']} {t['swap_mb']} MB" for t in bs.get("swap_top") or [])
+    return f", SWAP {used}/{mx} MB ({used * 100 // mx} %)" + (f" held by {top}" if top else "")
 
 
 def format_backstop_projects(bs: dict) -> str:
@@ -241,9 +273,10 @@ def format_status(s: dict) -> str:
             + (f", {bs['swap_fail_events']} swap fail(s)" if bs.get("swap_fail_events") else "")
             + (f", last {bs['last_event']}" if bs["last_event"] else "")
             + format_shmem(bs)
+            + format_swap_warning(bs)
         )
-    elif bs and (bs.get("shmem_mb") or 0) > bs.get("leak_alert_mb", 1024):
-        lines.append(f"  backstop off{format_shmem(bs)}")
+    elif bs and (format_shmem(bs) or format_swap_warning(bs)):
+        lines.append(f"  backstop off{format_shmem(bs)}{format_swap_warning(bs)}")
     if bs and (line := format_backstop_projects(bs)):
         lines.append(line)
     strays = (s.get("strays") or {}).get("items") or []
@@ -255,15 +288,27 @@ def format_status(s: dict) -> str:
     for j in s.get("jobs") or []:
         slot = f" [{j['slot']}]" if j.get("slot") else ""
         lines.append(
-            f"  job   {j['project']} {j['kind']} {j.get('key') or j['label']}{slot}{format_job_eta(j)}"
+            f"  job   {j['project']} {job_kind(j)} {j.get('key') or j['label']}{slot}{format_job_eta(j)}"
         )
     lt = s.get("light")
     if lt:
         lines.append(f"  light {lt['running']}/{lt['max']} (per project max {lt['per_project_max']})")
+        lines.extend(format_light_route(lt.get("route")))
     from loadgov.cli.image import format_image_line
 
     if line := format_image_line(s.get("image"), s.get("at")):
         lines.append(f"  {line}")
+    if line := format_quiet_line(s.get("quiet")):
+        lines.append(f"  {line}")
+    if line := format_day_line(s.get("day")):
+        lines.append(f"  {line}")
+    for name in ("heavy", "compile"):
+        if line := format_compile_line(s.get(name), name):
+            lines.append(f"  {line}")
+    if (bo := (s.get("compile") or {}).get("backoff") or {}).get("active"):
+        lines.append(f"  warn  backoff since {bo['since']}: heavy and compile 1 wide ({bo['reason']})")
+    if w := ((s.get("quiet") or {}).get("docker") or {}).get("warning"):
+        lines.append(f"  warn  quiet: {w}")
     pj = format_projects(s.get("projects"))
     if pj:
         lines.append(f"  projects {pj}")
@@ -285,6 +330,45 @@ def format_status(s: dict) -> str:
     if ui.get("enabled") and not ui.get("built"):
         lines.append("  warn  ui enabled but no build is installed (ui/README.md, docs/deployment.md)")
     return "\n".join(lines)
+
+
+def format_compile_line(c: dict | None, name: str = "compile") -> str | None:
+    """`compile width 2: day 07:00-23:00 Europe/Berlin, 2 compiles` (`heavy width ...` with `name` heavy),
+    `heavy width 1 (backed off: swap growth ...): ...` under a back-off; None while the day width is 1."""
+    if not c or c["day"]["width"] <= 1:
+        return None
+    d, bo = c["day"], c.get("backoff") or {}
+    why = (" (quiet hours)" if c.get("quiet")
+           else f" (backed off: {bo['reason']})" if bo.get("active") and d["active"]
+           else "" if d["active"] else " (outside the day window)")  # fmt: skip
+    src = " (override)" if d["source"] == "override" else ""
+    noun = "heavy jobs" if name == "heavy" else "compiles"
+    return f"{name} width {c['width']}{why}: day {d['window']} {d['timezone']}, {d['width']} {noun}{src}"
+
+
+def format_quiet_line(q: dict | None) -> str | None:
+    """`quiet 23:00-07:00 Europe/Berlin, 2 cores, active (until 07:00)`; None while quiet nights are off."""
+    if not q or not q.get("enabled"):
+        return None
+    when = q.get("next_change_local")
+    state = f"active (until {when})" if q["active"] else f"inactive (from {when})"
+    line = f"quiet {q['window']} {q['timezone']}, {q['max_cores']:g} cores, {state}"
+    if q["active"] and q.get("build_work_cores") is not None and q["build_work_cores"] != q["max_cores"]:
+        line += f", build work {q['build_work_cores']:g} while a BuildKit builder is busy"
+    return line + (" (override)" if q.get("source") == "override" else "")
+
+
+def format_day_line(d: dict | None) -> str | None:
+    """`day 07:00-23:00 Europe/Berlin, 6 cores 85 %, active (until 23:00)`; None while the day block is off.
+    Adds `, not applied (not the default profile)` while the window is active under another profile."""
+    if not d or not d.get("enabled"):
+        return None
+    when = d.get("next_change_local")
+    state = f"active (until {when})" if d["active"] else f"inactive (from {when})"
+    if d["active"] and not d.get("applies", True):
+        state += ", not applied (not the default profile)"
+    line = f"day {d['window']} {d['timezone']}, {d['max_cores']:g} cores {d['target_cpu_pct']:g} %, {state}"
+    return line + (" (override)" if d.get("source") == "override" else "")
 
 
 def _slot_cell(sl: dict) -> str:
@@ -349,7 +433,19 @@ def format_projects(projects: dict | None) -> str:
 
 
 def format_slot(name: str, sl: dict) -> str:
-    if sl["state"] == "free":
+    """`compile: held 2 of 2 by A, B [loadgov] since ...` for a wider slot (or more holders than its width
+    after the width dropped); a 1-wide slot keeps `heavy: held by A [loadgov] since ...`."""
+    width, holders = sl.get("width", 1), sl.get("holders") or []
+    if width > 1 or len(holders) > 1:
+        if sl["state"] == "free":
+            out = f"{name}: free (0 of {width})"
+        else:
+            who = ", ".join(h["holder"] for h in holders) or sl["holder"] or "unknown"
+            out = (f"{name}: {sl['state']} {max(len(holders), 1)} of {width} by {who} [{sl['source']}] "
+                   f"since {sl['held_since'] or '?'}")  # fmt: skip
+            keys = [h["key"] for h in holders if h.get("key")]
+            out += f" key {', '.join(keys)}" if keys else ""
+    elif sl["state"] == "free":
         out = f"{name}: free"
     else:
         who = sl["holder"] or "unknown"
@@ -379,11 +475,38 @@ def format_limits(lim: dict) -> str:
 def format_reply(op: str, reply: dict) -> str:
     if op == "stray_kill":
         return f"refused: {reply['reason']}"
+    if op == "set" and "after" in reply and "width" in reply["after"]:  # compile or heavy day settings
+        b, n, slot = reply["before"], reply["after"], reply.get("slot", "compile")
+        noun = "heavy job(s)" if slot == "heavy" else "compile(s)"
+
+        def c(x):
+            return f"{x['width']} {noun} {x['window']} {x['timezone']} ({x['source']})"
+
+        return f"{slot} day {'cleared' if reply['cleared'] else 'set'}: {c(n)}; was {c(b)}"
+    if op == "set" and "after" in reply and "target_cpu_pct" in reply["after"]:  # day settings
+        b, n = reply["before"], reply["after"]
+
+        def dy(x):
+            on = "on" if x["enabled"] else "off"
+            return (f"{on}, window {x['window']} {x['timezone']}, {x['max_cores']:g} cores "
+                    f"{x['target_cpu_pct']:g} % ({x['source']})")  # fmt: skip
+
+        return f"day {'cleared' if reply['cleared'] else 'set'}: {dy(n)}; was {dy(b)}"
+    if op == "set" and "after" in reply and "enabled" in reply["after"]:  # quiet settings
+        b, n = reply["before"], reply["after"]
+
+        def q(x):
+            on = "on" if x["enabled"] else "off"
+            return f"{on}, window {x['window']} {x['timezone']}, {x['max_cores']:g} cores ({x['source']})"
+
+        return f"quiet {'cleared' if reply['cleared'] else 'set'}: {q(n)}; was {q(b)}"
     if op == "set" and "after" in reply:  # image settings
         b, n = reply["before"], reply["after"]
         return (f"image {'cleared' if reply['cleared'] else 'set'}: window {n['window']} {n['timezone']}, "
                 f"beta interval {n['beta_interval_h']} h ({n['source']}); "
                 f"was {b['window']} {b['timezone']}, {b['beta_interval_h']} h ({b['source']})")  # fmt: skip
+    if reply.get("restrictedBy") == "system" and op == "set":
+        return f"refused: system restriction ({reply['reason']})"
     if reply.get("restrictedBy") == "system":
         return f"refused: the memory guard holds the pause ({reply['reason']})"
     if reply.get("refused"):
@@ -442,6 +565,44 @@ def _parser() -> argparse.ArgumentParser:
                     help="owner: a project's beta starts at most every N hours (0-336)")  # fmt: skip
     se.add_argument("--image-clear", action="store_true", dest="image_clear",
                     help="owner: drop the image overrides, back to the [image] config values")  # fmt: skip
+    se.add_argument("--quiet-enabled", dest="quiet_enabled", choices=("true", "false"),
+                    help="owner: turn quiet nights on or off, over [quiet] enabled")  # fmt: skip
+    se.add_argument("--quiet-window", dest="quiet_window", metavar="HH:MM-HH:MM",
+                    help="owner: quiet-night window (may cross midnight), over [quiet] window")  # fmt: skip
+    se.add_argument("--quiet-timezone", dest="quiet_timezone", metavar="ZONE",
+                    help="owner: IANA time zone of the quiet-night window")  # fmt: skip
+    se.add_argument("--quiet-max-cores", type=float, dest="quiet_max_cores", metavar="N",
+                    help="owner: total cores of build work in a quiet night (0.5 to CPU count)")  # fmt: skip
+    se.add_argument("--quiet-clear", action="store_true", dest="quiet_clear",
+                    help="owner: drop the quiet overrides, back to the [quiet] config values")  # fmt: skip
+    se.add_argument("--compile-day-width", type=int, dest="compile_day_width", metavar="N",
+                    help="owner: concurrent compiles in the day window (1-4)")  # fmt: skip
+    se.add_argument("--compile-day-window", dest="compile_day_window", metavar="HH:MM-HH:MM",
+                    help="owner: the day window of that width, over [compile] day_window")  # fmt: skip
+    se.add_argument("--compile-timezone", dest="compile_timezone", metavar="ZONE",
+                    help="owner: IANA time zone of the compile day window")  # fmt: skip
+    se.add_argument("--compile-day-clear", action="store_true", dest="compile_day_clear",
+                    help="owner: drop the compile day overrides, back to [compile]")  # fmt: skip
+    se.add_argument("--heavy-day-width", type=int, dest="heavy_day_width", metavar="N",
+                    help="owner: concurrent heavy jobs in the day window (1-4)")  # fmt: skip
+    se.add_argument("--heavy-day-window", dest="heavy_day_window", metavar="HH:MM-HH:MM",
+                    help="owner: the day window of that width, over [heavy] day_window")  # fmt: skip
+    se.add_argument("--heavy-timezone", dest="heavy_timezone", metavar="ZONE",
+                    help="owner: IANA time zone of the heavy day window")  # fmt: skip
+    se.add_argument("--heavy-day-clear", action="store_true", dest="heavy_day_clear",
+                    help="owner: drop the heavy day overrides, back to [heavy]")  # fmt: skip
+    se.add_argument("--day-enabled", dest="day_enabled", choices=("true", "false"),
+                    help="owner: turn the daytime limits on or off, over [day] enabled")  # fmt: skip
+    se.add_argument("--day-window", dest="day_window", metavar="HH:MM-HH:MM",
+                    help="owner: the day window (may cross midnight), over [day] window")  # fmt: skip
+    se.add_argument("--day-timezone", dest="day_timezone", metavar="ZONE",
+                    help="owner: IANA time zone of the day window")  # fmt: skip
+    se.add_argument("--day-max-cores", type=float, dest="day_max_cores", metavar="N",
+                    help="owner: default profile max_cores in the day window (0.5-CPUs)")  # fmt: skip
+    se.add_argument("--day-cpu-pct", type=float, dest="day_cpu_pct", metavar="PCT",
+                    help="owner: default profile target_cpu_pct in the day (35-90)")  # fmt: skip
+    se.add_argument("--day-clear", action="store_true", dest="day_clear",
+                    help="owner: drop the day overrides, back to the [day] config values")  # fmt: skip
     se.add_argument("--owner", action="store_true", help="act as the human owner (checked by the daemon)")
     se.add_argument("--project")
     _timing(se)
@@ -451,6 +612,18 @@ def _parser() -> argparse.ArgumentParser:
     cset.add_argument("profile")
     _timing(cset)
     cs.add_parser("clear", help="remove the ceiling")
+    ro = sub.add_parser("route", help="gates routed into the light lane (ILM-59)")
+    ros = ro.add_subparsers(dest="route_cmd", required=True)
+    rb = ros.add_parser("block", help="owner: never route a label into the light lane")
+    rb.add_argument("--project", required=True)
+    rb.add_argument("--label", required=True)
+    rb.add_argument("--owner", action="store_true", help="act as the human owner (checked by the daemon)")
+    rb.add_argument("--reason", required=True)
+    rc = ros.add_parser("clear", help="owner: let a label be routed into the light lane again")
+    rc.add_argument("--project", required=True)
+    rc.add_argument("--label", help="default: every never-route label of the project")
+    rc.add_argument("--owner", action="store_true", help="act as the human owner (checked by the daemon)")
+    rc.add_argument("--reason", required=True)
     rs = sub.add_parser("reset", help="owner: remove owner overrides (or every override with --all)")
     rs.add_argument("params", nargs="*", metavar="param", help="e.g. max_cores load_max")
     rs.add_argument("--all", action="store_true", help="also remove all agent overrides")
@@ -613,6 +786,8 @@ def slot_acquire(a: argparse.Namespace, out=None, sleep=None) -> int:
     a.lock_fd = None
     if a.fd is not None or getattr(a, "open_lock", False):
         args["client_lock"] = True
+    if getattr(a, "open_lock", False):
+        args["any_seat"] = True  # it opens the granted lock path itself: a seat > 0 of a wider slot will do
     if a.timeout_s:
         args["timeout_s"] = a.timeout_s
     key, why = resolve_key(a)
@@ -898,6 +1073,26 @@ def main(argv: list[str] | None = None, sleep=time.sleep) -> int:
                 args[k] = getattr(a, k)
         if a.image_clear:
             args["image_clear"] = True
+        for k in ("quiet_window", "quiet_timezone", "quiet_max_cores"):
+            if getattr(a, k) is not None:
+                args[k] = getattr(a, k)
+        if a.quiet_enabled is not None:
+            args["quiet_enabled"] = a.quiet_enabled == "true"
+        if a.quiet_clear:
+            args["quiet_clear"] = True
+        for slot in ("compile", "heavy"):
+            for k in (f"{slot}_day_width", f"{slot}_day_window", f"{slot}_timezone"):
+                if getattr(a, k) is not None:
+                    args[k] = getattr(a, k)
+            if getattr(a, f"{slot}_day_clear"):
+                args[f"{slot}_day_clear"] = True
+        for k in ("day_window", "day_timezone", "day_max_cores", "day_cpu_pct"):
+            if getattr(a, k) is not None:
+                args[k] = getattr(a, k)
+        if a.day_enabled is not None:
+            args["day_enabled"] = a.day_enabled == "true"
+        if a.day_clear:
+            args["day_clear"] = True
     elif a.cmd == "reset":
         op = "reset"
         args = {"params": a.params, "all": a.all, "reason": a.reason, "owner": a.owner}
@@ -911,6 +1106,9 @@ def main(argv: list[str] | None = None, sleep=time.sleep) -> int:
         args = {"project": a.project, "owner": a.owner, "reason": a.reason}
         if a.cmd == "freeze":
             args["ttl"] = a.ttl
+    elif a.cmd == "route":
+        op = "route_" + a.route_cmd
+        args = {"project": a.project, "label": a.label, "owner": a.owner, "reason": a.reason}
     elif a.cmd == "reap-daemons":
         op = "reap"
         args = {"reason": "loadctl reap-daemons"}
@@ -1012,6 +1210,10 @@ def main(argv: list[str] | None = None, sleep=time.sleep) -> int:
             else ""
         )
         print(f"unfroze {len(reply['thawed'])} tree(s){kept}")
+    elif op == "route_block":
+        print(f"{a.label}: never routed into the light lane" + ("" if reply["new"] else " (already was)"))
+    elif op == "route_clear":
+        print("routing cleared for: " + (", ".join(reply["cleared"]) or "nothing (no such label)"))
     elif op == "reap":
         word = "would stop" if reply["would"] else "stopped"
         pids = ", ".join(str(r["pid"]) for r in reply["reaped"])

@@ -44,6 +44,13 @@ class StateStore:
         host_id: str | None = None,
         job_endings: list | None = None,
         compile_peaks: dict | None = None,
+        quiet: dict | None = None,
+        compile_day: dict | None = None,
+        day: dict | None = None,
+        light_route: dict | None = None,
+        heavy_day: dict | None = None,
+        heavy_peaks: dict | None = None,
+        job_tmp: dict | None = None,
     ) -> None:
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         body = {
@@ -56,6 +63,13 @@ class StateStore:
             "host_id": host_id,
             "job_endings": job_endings or [],
             "compile_peaks": compile_peaks or {},
+            "quiet": quiet or {},
+            "compile_day": compile_day or {},
+            "day": day or {},
+            "light_route": light_route or {},
+            "heavy_day": heavy_day or {},
+            "heavy_peaks": heavy_peaks or {},
+            "job_tmp": job_tmp or {},
         }
         atomic_write_text(self.path, json.dumps(body, indent=1))
 
@@ -111,11 +125,56 @@ class StateStore:
             return {}
         return raw if isinstance(raw, dict) else {}
 
+    def load_light_route(self) -> dict:
+        """The saved gate-routing book: samples, never-route labels, counters (empty when missing)."""
+        try:
+            with open(self.path) as f:
+                raw = json.load(f).get("light_route")
+        except (OSError, ValueError, AttributeError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
     def load_image(self) -> dict:
         """The saved image train: queued jobs, last beta starts (empty when missing or unreadable)."""
         try:
             with open(self.path) as f:
                 raw = json.load(f).get("image")
+        except (OSError, ValueError, AttributeError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def load_quiet(self) -> dict:
+        """The saved quiet-nights override (empty when missing or unreadable)."""
+        try:
+            with open(self.path) as f:
+                raw = json.load(f).get("quiet")
+        except (OSError, ValueError, AttributeError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def load_compile_day(self) -> dict:
+        """The saved override of the compile slot's day width (empty when missing or unreadable)."""
+        try:
+            with open(self.path) as f:
+                raw = json.load(f).get("compile_day")
+        except (OSError, ValueError, AttributeError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def load_block(self, key: str) -> dict:
+        """A saved block that is an object (`heavy_day`, `heavy_peaks`); empty when missing or unreadable."""
+        try:
+            with open(self.path) as f:
+                raw = json.load(f).get(key)
+        except (OSError, ValueError, AttributeError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def load_day(self) -> dict:
+        """The saved override of the daytime limits (empty when missing or unreadable)."""
+        try:
+            with open(self.path) as f:
+                raw = json.load(f).get("day")
         except (OSError, ValueError, AttributeError):
             return {}
         return raw if isinstance(raw, dict) else {}

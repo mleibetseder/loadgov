@@ -331,6 +331,7 @@ class ImageTrain:
             "next_window_start": iso(nxt),
             "max_runtime_min": cfg.max_runtime_min, "beta_interval_h": cfg.beta_interval_h,
             "max_per_night": cfg.max_per_night, "env_allow": list(cfg.env_allow),
+            "separate_slot": cfg.separate_slot,
             "queued": len(self.queued()), "running": 1 if self.running() else 0,
             "queue": self.view(cfg, now, expected, hold, url_template, limit),
         }  # fmt: skip

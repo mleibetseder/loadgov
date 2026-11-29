@@ -70,9 +70,10 @@ enabled = false
 # project_memory_max_mb = 0       # built-in default: off
 # project_memory_high_pct = 90    # MemoryHigh as % of the cap (50..100)
 # Read-only, also with enabled = false: tmpfs files (/tmp) a job wrote stay charged to its slice after it
-# ends, and a SIGKILL skips the job's own cleanup. A slice holding more than leak_alert_mb of shmem (file
-# cache is reclaimable and does not count) with no process for leak_alert_min minutes raises one
-# `backstop_leak` warning; tmpfs directories of at
+# ends, and a SIGKILL skips the job's own cleanup. A slice holding more than leak_alert_mb of shmem plus
+# swapped-out pages (file cache is reclaimable and does not count) with no process for leak_alert_min
+# minutes raises one `backstop_leak` warning. build-work.slice swap use above 80 % of its swap.max for
+# leak_alert_min minutes raises one `backstop_swap` warning naming what holds it; tmpfs directories of at
 # least leftover_report_mb are named with the jobs that likely wrote them. Nothing is ever deleted.
 # leak_alert_mb = 1024
 # leak_alert_min = 5
@@ -130,6 +131,14 @@ enforce = false
 # url = "http://192.0.2.20:7420"       # that host's REST surface
 # token_env = "LOADGOV_TOKEN_BUILD_B"
 # mode = "monitor"                     # "monitor" (only watched) or "govern"
+
+[jobs]
+# Every `loadctl run` job gets a private TMPDIR (mode 0700; TMPDIR, TMP and TEMP) that is removed when the job ends
+# (docs/protocol.md "Job TMPDIR"). loadgov removes exactly that directory, checked by path and device/inode.
+# tmpdir = true
+# Default: <system temp dir>/loadgov-jobs. An absolute, normalised path; live on reload.
+# tmpdir_base = "/var/tmp/loadgov-jobs"
+# A project that cannot use it yet opts out with  [projects.<name>]  job_tmpdir = false
 
 [keys]
 # Link template for the issue key of a queue item or job (`loadctl run --key`, LOADGOV_KEY). It must
@@ -293,6 +302,38 @@ io_psi_gate = false      # io PSI some avg60 < 25 blocks only when true; otherwi
 # max_runtime_min = 90         # past this an image job raises image_overrun:<project> (never killed)
 # max_per_night = 6            # image jobs started per window
 # env_allow = ["PATH", "HOME", "LANG", "DOCKER_HOST", "DOCKER_CONFIG", "LOADGOV_KEY"]  # kept for a job
+# separate_slot = false        # true: image jobs queue in a lane of their own (1 wide) and may run beside a
+#                              # heavy job when memory admits it and no slot back-off is active (ILM-60);
+#                              # false (default): they queue in the heavy queue, one heavy job at a time
+
+# ---- Quiet nights -------------------------------------------------------------------------------
+# Inside the window all build work shares max_cores cores in total: build-work.slice (a system cap on
+# max_cores: agents cannot raise it, nothing is cancelled) and, with docker = true, the BuildKit builder
+# containers of the docker-container driver (buildx_buildkit_*, `docker update --cpus`). The changes need
+# the governor enforce flag; undoing them is always allowed. Builds of the default docker driver (inside dockerd)
+# are not capped. Applied on reload; the owner can override enabled, window, timezone and max_cores at run
+# time with `loadctl set --quiet-window ... --owner --reason ...` (see docs/protocol.md "Quiet nights"):
+# [quiet]
+# enabled = false
+# window = "23:00-07:00"       # HH:MM-HH:MM wall-clock times of `timezone`; may cross midnight
+# timezone = "UTC"             # IANA name, e.g. "America/New_York"
+# max_cores = 2.0              # the total, 0.5 to the CPU count
+# docker = true                # also cap the BuildKit builder containers inside the total
+
+# ---- Daytime limits -----------------------------------------------------------------------------
+# Inside the window the default profile runs on these max_cores and target_cpu_pct instead of its own
+# values (the owner baseline, not an override: agents may tighten below them, owner overrides and the
+# ceiling still win, and another profile the owner chose, e.g. silent, is never changed). Every other
+# profile field, the memory limits and quiet nights stay as they are; a quiet night's cap still applies on
+# top. At the window's end agent overrides looser than the profile's own values are cancelled. The defaults
+# are the built-in balanced values: set both. Applied on reload; the owner can override every key at run
+# time with `loadctl set --day-max-cores ... --owner --reason ...` (see docs/protocol.md "Daytime limits"):
+# [day]
+# enabled = false
+# window = "07:00-23:00"       # HH:MM-HH:MM wall-clock times of `timezone`; may cross midnight
+# timezone = "UTC"             # IANA name, e.g. "America/New_York"
+# max_cores = 3.5              # 0.5 to the CPU count
+# target_cpu_pct = 65          # 35-90, step 5 (the profiles' range)
 
 # ---- Light lane (loadctl run --kind light) -----------------------------------------------------
 # Small read-only checks (lint, shellcheck, formatters in check mode, link and config checks, small unit
@@ -304,6 +345,14 @@ io_psi_gate = false      # io PSI some avg60 < 25 blocks only when true; otherwi
 # max_runtime_s = 600          # loadctl kills the scope after this long (exit 76, LIGHT_OVERRUN), 30-1800
 # max_light_per_project = 2    # registered light jobs of one project, 1-8 (the host-wide cap is the
 #                              # profile's max_light)
+# Run a `loadctl run --kind gate` as a light job once its learned history is small (never compile, image,
+# impl; never in a quiet night). A routed run that overruns is run again once as a real gate and the label
+# is not routed again until `loadctl route clear` (docs/protocol.md "Routing small gates"). Default off.
+# route_gates = false
+# route_max_mb = 700           # p90 memory peak at or below this, 64-4096 (at most memory_max_mb)
+# route_max_s = 360            # p90 runtime at or below this, 10-1800 (at most max_runtime_s)
+# route_min_samples = 5        # complete endings (ok or failed) needed, 3-50
+# route_never = []             # ["project:label", ...] gates never routed (not safe to run twice)
 
 # ---- Compile memory admission (the compile slot, docs/protocol.md "Slots") ---------------------------
 # A compile (loadctl run --kind compile --label <crate>) starts only when MemAvailable is at least the
@@ -315,3 +364,31 @@ io_psi_gate = false      # io PSI some avg60 < 25 blocks only when true; otherwi
 # history = 20                 # last N peaks per crate the percentile is taken over, 1-50
 # percentile = 90              # of those peaks, 50-100 (100 = the maximum)
 # max_memory_wait_s = 900      # a compile held back this long is admitted anyway, 10-86400
+#                              # (with [backstop] project caps the compile's slice must have room too)
+# day_width = 1                # concurrent compiles inside day_window, 1-4 (1 outside it and in quiet nights)
+# day_window = "07:00-23:00"   # local HH:MM-HH:MM in timezone; may cross midnight
+# timezone = "UTC"             # IANA name of day_window
+
+# ---- Heavy slot width (docs/protocol.md "Heavy slot width") ----------------------------------------
+# Up to day_width gates or image builds at once inside day_window, 1 outside it and in quiet nights. A
+# second one starts only when host memory and its project's slice cap cover its learned peak plus the
+# guard floor beside what the running one may still add; it never takes a timeout or idle escape.
+# [heavy]
+# day_width = 1                # concurrent heavy jobs inside day_window, 1-4
+# day_window = "07:00-23:00"   # local HH:MM-HH:MM in timezone; may cross midnight
+# timezone = "UTC"             # IANA name of day_window
+# memory_admission = false     # true: the first heavy job passes the memory admission too
+# default_peak_mb = 8192       # expected peak of a heavy job without history, 64-262144
+# history = 20                 # last N peaks per (project, label), 1-50
+# percentile = 90              # of those peaks, 50-100
+# max_memory_wait_s = 900      # the first heavy job (memory_admission on) is admitted anyway after this
+
+# ---- Slot back-off (docs/protocol.md "Slot back-off") ----------------------------------------------
+# Under memory pressure (the memory guard's resume level, trend rule or a pause), swap growth or CPU
+# pressure the heavy and compile slots are 1 wide until calm_samples calm samples in a row. Running jobs
+# are never stopped.
+# [backoff]
+# swap_growth_mb = 512         # swap grew more than this within swap_window_s, 64-65536
+# swap_window_s = 300          # 30-3600
+# cpu_psi_pct = 40             # cpu PSI avg60 (counted while the CPU is busy) above this, 1-100
+# calm_samples = 60            # 5 s samples without a trigger before the day width comes back, 1-720

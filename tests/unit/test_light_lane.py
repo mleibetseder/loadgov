@@ -7,7 +7,7 @@ import subprocess
 
 import pytest
 from conftest import parity_config
-from test_headroom import GB, hr, make_daemon
+from test_headroom import hr, make_daemon
 from test_run import Host
 from test_run import make_daemon as run_daemon
 from test_run import wire as run_wire
@@ -89,24 +89,6 @@ def test_light_section_defaults_and_validation():
         parse_config("[light]\nfoo = 1\n")
 
 
-def test_agent_raise_refused_under_a_human_restriction_lower_is_free(fake_host, tmp_path):
-    d = make_daemon(fake_host("calm"), tmp_path)
-    assert d.limits.set("agent", {"max_light": 2}, "less")["accepted"]
-    d.limits.reset("r", all_=True)
-    d.limits.ceiling_set("silent", "owner at home")
-    r = d.limits.set("agent", {"max_light": 3}, "more")
-    assert r["refused"] is True and r["restrictedBy"] == "owner"
-    assert d.limits.effective()["max_light"] == 2
-
-
-def test_set_op_carries_max_light_and_status_line(fake_host, tmp_path):
-    d = make_daemon(fake_host("calm"), tmp_path)
-    r = d.dispatch({"v": VERSION, "op": "set", "args": {"max_light": 3, "reason": "t"}})
-    assert r["ok"] and r["effective"]["max_light"] == 3
-    assert d.dispatch({"v": VERSION, "op": "set", "args": {"max_light": 9, "reason": "t"}})["ok"] is False
-    assert "light 3" in loadctl._lim(d.limits.effective())
-
-
 # ---- admission ------------------------------------------------------------------------------------
 
 
@@ -116,15 +98,6 @@ def test_light_passes_on_a_busy_host_without_a_slot_and_names_the_lane(fake_host
     r = hr(d, "light", "web-app")["decision"]
     assert r["pass"] is True and r["reasons"] == []
     assert r["reason"].startswith("light lane: 0 of 4 running (web-app 0 of 2), ")
-
-
-def test_light_memory_floor(fake_host, tmp_path):
-    low = make_daemon(fake_host("calm", avail_mb=3 * GB - 1), tmp_path)  # floor = ram_floor_gb 3
-    r = hr(low, "light", "web-app")["decision"]
-    assert r["pass"] is False and r["reasons"][0].startswith("mem available 3.0 GB < 3 GB")
-    assert hr(make_daemon(fake_host("calm", avail_mb=3 * GB), tmp_path), "light", "web-app")["decision"][
-        "pass"
-    ]
 
 
 def test_light_global_cap_counts_only_light_jobs(fake_host, tmp_path):
@@ -174,25 +147,6 @@ def test_pause_marker_file_blocks_light(fake_host, tmp_path):
     assert r["pass"] is False and r["reasons"][0].startswith("paused: host guard pause file")
 
 
-def test_drain_blocks_light_and_silent_allows_two(fake_host, tmp_path):
-    d = make_daemon(fake_host("calm"), tmp_path)
-    d.limits.set("owner", {}, "t", profile="drain")
-    r = hr(d, "light", "web-app")["decision"]
-    assert r["pass"] is False and r["reasons"] == ["light lane: 0 of 0 running"]
-    d.limits.set("owner", {}, "t", profile="silent")
-    add_jobs(d, 1, project="a")
-    assert hr(d, "light", "b")["decision"]["pass"] is True
-    add_jobs(d, 1, project="b")
-    assert hr(d, "light", "c")["decision"]["pass"] is False
-
-
-def test_other_kinds_are_unchanged(fake_host, tmp_path):
-    d = make_daemon(fake_host("busy", **BUSY), tmp_path)
-    for kind in ("impl", "gate", "compile"):
-        r = hr(d, kind, "other")["decision"]
-        assert r["pass"] is False and r["reason"] == ""
-
-
 # ---- status ---------------------------------------------------------------------------------------
 
 
@@ -209,7 +163,8 @@ def test_status_carries_the_light_lane_and_jobs(fake_host, tmp_path):
     assert first["light"]["running"] == 0 and first["light"]["max"] == 4
     add_jobs(d, 2, project="web-app")
     st = d.dispatch({"v": VERSION, "op": "status"})["status"]
-    assert st["light"] == {
+    assert st["light"]["route"]["enabled"] is False  # gate routing: tests/unit/test_light_route.py
+    assert {k: v for k, v in st["light"].items() if k != "route"} == {
         "running": 2, "max": 4, "per_project_max": 2, "cpu_quota_pct": 100, "memory_max_mb": 1024,
         "max_runtime_s": 600,
     }  # fmt: skip

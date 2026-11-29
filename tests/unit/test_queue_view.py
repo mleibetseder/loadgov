@@ -152,9 +152,11 @@ def test_waiters_are_published_in_fifo_order(tmp_path):
     assert (h["key"], h["url"], h["queue"]) == ("PROJ-1", "https://tracker.example/issues/PROJ-1", 2)
     first, second = h["waiters"]
     assert first == {
-        "position": 1, "project": "proj", "label": "second", "kind": "gate", "key": "PROJ-2",
+        "position": 1, "lane": "heavy", "project": "proj", "label": "second", "kind": "gate", "key": "PROJ-2",
         "url": "https://tracker.example/issues/PROJ-2", "pid": 11, "queued_since": stamp(T0 + 60),
         "wait_s": 60, "expected_s": 600.0, "eta": stamp(T0 + 600),
+        **dict.fromkeys(("reason", "admission", "needs_mb", "free_mb", "peak_mb", "reserved_mb", "slice_cap_mb",
+                         "slice_used_mb")),  # ILM-58: the heavy memory admission's fields, null unless held back
     }  # fmt: skip
     assert (second["position"], second["kind"], second["key"], second["url"]) == (2, None, None, None)
     assert (second["wait_s"], second["expected_s"], second["eta"]) == (30, None, stamp(T0 + 1200))
@@ -230,6 +232,7 @@ def test_saved_holder_keeps_the_key_and_an_old_state_file_still_loads(tmp_path):
     r2.m.restore(saved)
     assert r2.m.slots["heavy"].holder.key == "PROJ-1"
     old = json.loads(json.dumps(saved))
+    del old["heavy"]["holders"]  # a state file from before ILM-55 has only `holder`
     for k in ("key", "job_kind"):
         del old["heavy"]["holder"][k]  # a state file from before this change
     r3 = Rig(tmp_path)

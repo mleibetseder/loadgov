@@ -9,7 +9,16 @@ Pure: no I/O; the clock is injected. Priority is system > human (owner) > agent:
   `baseline()`) is refused, never clamped;
 - an agent loosening without a restriction expires (default 2 h, max 12 h) and then resets;
 - an owner profile switch, or any owner change that leaves a restriction active, cancels every
-  agent override looser than the baseline, judged from the current state.
+  agent override looser than the baseline, judged from the current state;
+- a *system cap* (`system_caps`, set by the daemon, e.g. quiet nights) caps the effective value last,
+  over every principal; an agent request looser than it is refused with `restrictedBy: "system"`. It
+  cancels nothing: an override looser than the cap is held down while the cap lasts and applies again
+  after it;
+- *day values* (`day`, set by the daemon from `[day]`, ILM-56) replace the default profile's values while
+  the default profile is active, and only then: for every rule above (baseline, restriction, cancellation)
+  they are that profile's values, never an override and never applied to another profile. A change of them
+  moves the baseline like an owner profile switch: every agent override looser than the new baseline is
+  cancelled.
 
 "Tighter" is per parameter (`config.RESTRICTIVE`): lower for cores, cpu %, load, implementers and
 the build limits, but *higher* for `ram_floor_gb`, because a higher floor makes the memory guard
@@ -88,19 +97,31 @@ class Limits:
         state: LimitState,
         clock: Callable[[], float] = time.time,
         default_profile: str = "balanced",
+        day: dict | None = None,  # the day values at load (ILM-56): the load-time rule judges with them
     ):
         self.profiles, self.state, self.clock = profiles, state, clock
         self.default_profile = default_profile
         self.events: list[dict] = []
+        self.system_caps: dict[str, tuple[float, str]] = {}  # param -> (value, reason); not persisted
+        self.day: dict[str, float] = dict(
+            day or {}
+        )  # param -> the default profile's day value; not persisted
         self._commit(self.effective())  # a restored state may violate the rule: fix it at load
 
     # ---- reading -------------------------------------------------------------------------------
 
+    def profile_values(self) -> dict:
+        """The tunables of the active profile; the day values replace the default profile's own."""
+        vals = {k: getattr(self.profiles[self.state.profile], k) for k in PARAMS}
+        if self.state.profile == self.default_profile:
+            vals.update(self.day)
+        return vals
+
     def _values(self, with_agent: bool) -> dict:
-        """The five tunables: profile, then owner/system overrides, then (optionally) agent overrides,
-        then the owner ceiling as a cap."""
-        st, base = self.state, self.profiles[self.state.profile]
-        vals = {k: getattr(base, k) for k in PARAMS}
+        """The five tunables: profile (day values included), then owner/system overrides, then (optionally)
+        agent overrides, then the owner ceiling as a cap."""
+        st = self.state
+        vals = self.profile_values()
         for o in st.overrides:  # in creation order: the later override wins
             if o.principal != AGENT:
                 vals[o.param] = o.value
@@ -120,6 +141,8 @@ class Limits:
     def effective(self) -> dict:
         st, base = self.state, self.profiles[self.state.profile]
         vals = self._values(True)
+        for k, (cap, _) in self.system_caps.items():  # last, over every principal; not in the baseline
+            vals[k] = tighten(k, vals[k], cap)
         cargo, vitest = base.cargo_build_jobs, base.vitest_max_workers
         shard = base.gate_shard_budget
         if st.ceiling:
@@ -147,11 +170,11 @@ class Limits:
             flag = getattr(st, kind)
             if flag:
                 return {"kind": kind, "reason": flag.reason, "ceiling": None}
-        base = self.profiles[st.profile]
+        base = self.profile_values()
         if st.profile_restricts:
             return {"kind": "profile", "reason": f"owner profile {st.profile}", "ceiling": None}
         for o in st.overrides:
-            if o.principal != AGENT and (o.restricts or tighter(o.param, o.value, getattr(base, o.param))):
+            if o.principal != AGENT and (o.restricts or tighter(o.param, o.value, base[o.param])):
                 return {"kind": "override", "reason": o.reason, "ceiling": None}
         return None
 
@@ -196,6 +219,9 @@ class Limits:
             "hold": st.hold.reason if st.hold else None,
             "freeze": st.freeze.reason if st.freeze else None,
             "restriction": {"active": r is not None, "by": OWNER if r else None, **(r or {})},
+            "system_caps": [
+                {"param": k, "value": v, "reason": why} for k, (v, why) in self.system_caps.items()
+            ],
         }
 
     def drain_events(self) -> list[dict]:
@@ -273,6 +299,13 @@ class Limits:
             targets = {k: getattr(self.profiles[profile], k) for k in PARAMS} if profile else {}
             targets.update(changes)
             targets = {k: v for k, v in targets.items() if v != before[k]}
+            over = [(k, *self.system_caps[k]) for k, v in targets.items()
+                      if k in self.system_caps and loosens(k, v, self.system_caps[k][0])]  # fmt: skip
+            if over:  # system > human > agent: checked before the owner restriction
+                k, cap, why = over[0]
+                r = {"kind": "system", "reason": why, "ceiling": None, "param": k, "cap": cap}
+                self._event("set", principal, "refused", reason, before, before, restriction=r)
+                return {"ok": False, "refused": True, "restrictedBy": SYSTEM, "reason": why, "ceiling": None}
             owner_base = self.baseline()
             if any(loosens(k, v, owner_base[k]) for k, v in targets.items()):
                 r = self.restriction()
@@ -300,11 +333,10 @@ class Limits:
                     tighter(k, getattr(self.profiles[profile], k), getattr(dflt, k)) for k in PARAMS
                 )
 
+        prof = self.profile_values()
         for k, v in targets.items():
             st.overrides = [o for o in st.overrides if not (o.principal == principal and o.param == k)]
-            restricts = principal != AGENT and (
-                tighter(k, v, before[k]) or tighter(k, v, getattr(self.profiles[st.profile], k))
-            )
+            restricts = principal != AGENT and (tighter(k, v, before[k]) or tighter(k, v, prof[k]))
             st.overrides.append(
                 Override(
                     f"o{st.next_id}", principal, k, v, reason, now, expires, before[k], project, restricts
@@ -325,6 +357,18 @@ class Limits:
             "changed": {k: {"before": before[k], "after": after[k]} for k in after if before[k] != after[k]},
             "effective": after,
         }
+
+    def set_day(self, values: dict, force: bool = False) -> bool:
+        """The daemon's day values ({} outside the window). A change moves the default profile's baseline:
+        like an owner profile switch it cancels every agent override looser than the new baseline (`force`:
+        also without a change, for the first step after a start). True when the values changed."""
+        if values == self.day and not force:
+            return False
+        before, changed = self.effective(), values != self.day
+        self.day = dict(values)
+        if self.state.profile == self.default_profile:
+            self._commit(before, force=True)
+        return changed
 
     def ceiling_set(
         self,

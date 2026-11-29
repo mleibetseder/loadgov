@@ -430,7 +430,7 @@ def test_a_long_hold_alone_is_not_stuck_and_heavy_slot_mirrors_the_slot_flag(fak
     assert s["held_s"] >= 46 * 60 and s["idle_s"] is None and s["stuck"] is False and s["held_since"]
     assert st["heavy_slot"]["stuck"] is False
     slot = d.slots.slots["heavy"]  # now it is known and has been idle for 11 minutes
-    slot.progress = Progress(d.slots._watch_key(slot), t[0], t[0], 1.0, t[0] - 11 * 60, True)
+    slot.progress = {0: Progress(d.slots._watch_key(slot), t[0], t[0], 1.0, t[0] - 11 * 60, True)}
     st = d.tick()
     assert st["slots"]["heavy"]["stuck"] is True and st["heavy_slot"]["stuck"] is True
     assert call(d, "status")["status"]["heavy_slot"]["stuck"] is True
@@ -500,7 +500,8 @@ def test_status_has_valid_slots_section(fake_host, tmp_path):
         "key": None, "url": None, "waiters": [],
             "state": "free", "holder": None, "source": None, "queue": 0, "nested": 0, "held_since": None,
         "held_s": None, "idle_s": None, "stuck": False,
-        "hold": None, "hold_origin": None,
+        "hold": None, "hold_origin": None, "memory_admission": False, "width": 1, "image_lane": False,
+            "holders": [],
     }  # fmt: skip
     assert call(d, "status")["status"]["slots"]["compile"]["state"] == "free"
 

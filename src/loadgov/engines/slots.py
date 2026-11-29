@@ -16,6 +16,19 @@ A loadgov holder is bound to a holder ref: a pid (plus start time) until `loadct
 then the job scope (`bind_scope`): the slot stays held while the scope's `cgroup.procs` is non-empty, even
 after `loadctl run` itself died, and is released on explicit release or on the first tick after the ref is
 gone. A dropped client connection never releases it (ADR-0001).
+
+A slot may be wider than 1 (`width`: the compile slot's day width, ILM-55, and the heavy slot's, ILM-58): it
+then has up to `width` holders, each on a seat. Seat 0 is the slot's own lock file (the one legacy scripts
+take); seat n > 0 has a lock file of its own (`<stem>-<n+1>.lock` and `.holder`), which only `loadctl run`
+opens (`any_seat`). A width that drops never stops a holder: no new one is granted until the slot has fewer
+holders than its width.
+
+The image lane (ILM-60, `[image] separate_slot`): image jobs (`kind` image) have a queue of their own and at
+most 1 image holder, but no lock files of their own: they take seats of the heavy slot, so seat 0 (the legacy
+heavy lock) is theirs when they run alone and a raw-lock user still sees them. The slot then has room for its
+width plus one image job (`_cap`); the back-off, which makes the width 1, leaves no room beside a running job
+in either direction. Both lanes have a head that waits on its own, and anything beside another job is a
+second seat that passes the strict memory admission.
 """
 
 from __future__ import annotations
@@ -28,7 +41,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 
-from loadgov.config import CompileConfig
+from loadgov.config import CompileConfig, HeavyConfig
 from loadgov.engines.eta import finish_estimate, queue_starts
 from loadgov.host.procfs import HostFS
 from loadgov.keys import key_url
@@ -65,6 +78,7 @@ PROGRESS_MIN_CORES = 0.01  # less than 1 % of one core between two samples is no
 QUEUE_STALE_S = 60  # a waiter that has not polled for this long is gone
 HOLD_PROJECT, HOLD_LABEL = "home-assistant", "hold"
 OWNER_ORIGIN, PROFILE_ORIGIN = "owner", "profile"
+IMAGE_LANE = "image"  # the lane of image jobs in the heavy slot (ILM-60)
 
 
 def read_stat(pid: int) -> str | None:
@@ -149,6 +163,10 @@ class Holder:
     job_kind: str | None = None  # kind of the job (impl, gate, ...) when the client said so
     key: str | None = None  # issue key the client passed; never derived
     job_since: float | None = None  # registration time of the bound job (jobs[].since); None until bound
+    seat: int = 0  # 0 = the slot's own lock file; seat n > 0 = `<lock stem>-<n+1>.lock` (a wider slot)
+    peak_mb: float | None = (
+        None  # the expected peak the holder was admitted with (memory admission), else None
+    )
 
     @property
     def ref(self) -> HolderRef:
@@ -172,7 +190,10 @@ class Waiter:
     kind: str | None = None
     key: str | None = None
     mem_noted: bool = False  # the memory wait is audited once per blocked period (reset when it fits)
-    mem_since: float | None = None  # when the current memory wait began
+    slice_noted: bool = False  # the same for the slice-headroom wait
+    mem_since: float | None = None  # when the current memory wait (host or slice) began
+    any_seat: bool = False  # the client opens the granted lock path itself (loadctl run): any seat will do
+    peak_mb: float | None = None  # the expected peak of the last admission check (kept on the holder)
     admitted: tuple[str, str] | None = None  # (audit op, reason) when idle escape or timeout admitted it
 
 
@@ -198,6 +219,7 @@ class Nested:
     pid: int
     start: int | None
     since: float
+    seat: int = 0  # the seat of the holder it is nested under
 
 
 @dataclass
@@ -205,14 +227,32 @@ class Slot:
     name: str
     lock: str
     holder_file: str
-    holder: Holder | None = None
+    holders: list[Holder] = field(default_factory=list)  # in grant order; more than one only when wider
     fd: int | None = None  # the daemon's own flock, for daemon-owned holds only
     queue: list[Waiter] = field(default_factory=list)
-    nested: list[Nested] = field(default_factory=list)  # grants to descendants of the current holder
-    progress: Progress | None = None
+    nested: list[Nested] = field(default_factory=list)  # grants to descendants of the current holders
+    progress: dict[int, Progress] = field(default_factory=dict)  # seat -> CPU progress of its holder
     hold: dict | None = None  # {reason, since, origin}
     legacy: dict | None = None  # {line, pid, since} when someone loadgov did not grant holds the lock
-    mem_block: dict | None = None  # the head waiter held back for memory (compile admission), else None
+    mem_block: dict | None = None  # the head waiter held back for memory (memory admission), else None
+    image_block: dict | None = None  # the same for the head of the image lane (ILM-60)
+
+    @property
+    def holder(self) -> Holder | None:
+        """The first (oldest) holder; the only one of a 1-wide slot."""
+        return self.holders[0] if self.holders else None
+
+    def holder_of(self, pid: int) -> Holder | None:
+        """The job holder granted to `pid`."""
+        return next((h for h in self.holders if h.kind == "job" and h.pid == pid), None)
+
+    def seat_files(self, seat: int) -> tuple[str, str]:
+        """(lock, holder file) of a seat: seat 0 is the slot's own pair, seat n `<stem>-<n+1>.lock` and
+        `.holder`."""
+        if seat == 0:
+            return self.lock, self.holder_file
+        stem = self.lock.removesuffix(".lock")
+        return f"{stem}-{seat + 1}.lock", f"{stem}-{seat + 1}.holder"
 
 
 class SlotManager:
@@ -228,12 +268,24 @@ class SlotManager:
         # (project, kind) -> median duration of finished jobs in seconds, None when unknown; set by the daemon
         self.expected_s: Callable[[str, str], float | None] = lambda project, kind: None
         self.url_template = ""  # [keys] url
-        # compile memory admission (docs/protocol.md "Compile memory admission"); wired by the daemon
+        # memory admission (docs/protocol.md "Compile memory admission", "Heavy slot width"); daemon-wired
         self.compile_cfg = CompileConfig()
+        self.heavy_cfg = HeavyConfig()
+        # (project, label, history, percentile) -> the learned peak in MB, None when unknown; per slot
         self.expected_peak: Callable[[str, str, int, int], float | None] = lambda p, label, h, q: None
+        self.heavy_peak: Callable[[str, str, int, int], float | None] = lambda p, label, h, q: None
         self.memory: Callable[[], tuple[int, int, int] | None] = lambda: None  # (avail, total, low floor) MB
         # does build work run that is not the waiter's own ancestry (its gate or impl job)? arg: waiter pid
         self.work_running: Callable[[int], bool] = lambda pid: False
+        # the project's slice caps for the slice-headroom check: [{unit, cap_mb, usage_mb}] of its slice and
+        # every capped dash-prefix parent, [] when no cap applies; wired by the daemon (backstop)
+        self.slice_caps: Callable[[str], list[dict]] = lambda project: []
+        # how many holders a slot may have now ([compile] / [heavy] day_width in its window, the back-off
+        # cap); daemon-wired
+        self.width: Callable[[str], int] = lambda name: 1
+        # ILM-60: `[image] separate_slot` is on / the slot back-off is active; daemon-wired
+        self.image_lane: Callable[[], bool] = lambda: False
+        self.backoff: Callable[[], bool] = lambda: False
 
     # ---- events ----------------------------------------------------------------------------------
 
@@ -272,12 +324,12 @@ class SlotManager:
             "since": _since_epoch(parsed["since"]) if named else None,
         }
 
-    def _open_lock(self, s: Slot) -> int:
-        return os.open(self.fs.lock_path(s.lock), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
+    def _open_lock(self, lock: str) -> int:
+        return os.open(self.fs.lock_path(lock), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
 
-    def _probe(self, s: Slot) -> bool:
-        """True when nobody holds the real lock right now (taken and dropped at once)."""
-        fd = self._open_lock(s)
+    def _probe(self, lock: str) -> bool:
+        """True when nobody holds the real lock file `lock` right now (taken and dropped at once)."""
+        fd = self._open_lock(lock)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -288,7 +340,7 @@ class SlotManager:
 
     def _lock(self, s: Slot) -> bool:
         """Daemon-owned hold: take the real lock and keep it. False when somebody else holds it."""
-        fd = self._open_lock(s)
+        fd = self._open_lock(s.lock)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -310,12 +362,13 @@ class SlotManager:
 
         A job holder's real lock is taken by its client; here the daemon only checks it is free. A hold
         is the daemon's own: it flocks the lock file and writes the holder line itself."""
-        path = self.fs.lock_path(s.lock)
+        lock, holder_file = s.seat_files(h.seat)
+        path = self.fs.lock_path(lock)
         # `enforce` governs what the daemon does itself (holds). A client that takes the real flock itself
         # replaces a legacy lock user, so it always does, in either mode.
         real = self.enforce if h.kind == "hold" else (self.enforce or h.client_lock)
         if not real:
-            hpath = self.fs.lock_path(s.holder_file)
+            hpath = self.fs.lock_path(holder_file)
             self._ev(
                 "slot_lock", "would", f"WOULD flock {path}; WOULD write {hpath}: {h.line()}",
                 s, project=h.project, pid=h.pid,
@@ -329,8 +382,9 @@ class SlotManager:
                     return False
                 with open(self.fs.lock_path(s.holder_file), "w") as f:
                     f.write(h.line() + "\n")
-            elif not self._probe(s):
-                s.legacy = {"line": None, "pid": None, "since": None}
+            elif not self._probe(lock):
+                if h.seat == 0:  # a seat > 0 lock is loadgov's own: busy there is no legacy holder
+                    s.legacy = {"line": None, "pid": None, "since": None}
                 return False
         except OSError as e:
             self._unlock(s)
@@ -342,35 +396,68 @@ class SlotManager:
     # ---- state machine ---------------------------------------------------------------------------
 
     def _advance(self, s: Slot) -> None:
-        """Free slot: a pending hold takes it first, else the head of the queue. Never preempts."""
-        if s.holder is not None:
+        """Hand out what is free: a pending hold takes the slot once it has no holder, else the head of the
+        queue takes a free seat while the slot has fewer holders than its width (one grant per call). Never
+        preempts: when the width drops, every holder finishes normally and the next grant waits for room.
+        With the image lane on, the head of each lane is looked at on its own (the heavy lane first, one
+        grant per call): a head held back for memory does not hold back the other lane."""
+        s.mem_block = s.image_block = None
+        if any(h.kind == "hold" for h in s.holders):
             return
-        s.mem_block = None
-        s.legacy = self._detect_legacy(s)
-        if s.legacy is not None:
-            return
+        if not any(h.seat == 0 for h in s.holders):  # the slot's own lock is not ours: a legacy holder?
+            s.legacy = self._detect_legacy(s)
+            if s.legacy is not None:
+                return
         now = self.clock()
         if s.hold is not None:
+            if s.holders:
+                return  # the hold takes the slot once every job holder has ended
             h = Holder(HOLD_PROJECT, HOLD_LABEL, self.self_pid, now, "hold", self._start(self.self_pid))
             if self._take(s, h):
-                s.holder = h
+                s.holders.append(h)
                 self._ev(
                     "hold", "granted", f"slot held: {s.hold['reason']}", s, self._who(s.hold), after=h.line()
                 )
             return
-        while s.queue:
-            w = s.queue[0]
-            s.mem_block = self._memory_block(s, w)
-            if s.mem_block:
-                return  # FIFO: the head waits for memory and so does everyone behind it
+        if s.name == "compile" and self.image_lane() and self.backoff() and self._image_running():
+            return  # ILM-60: under back-off no compile starts beside a running image-lane job
+        width = max(1, self.width(s.name))
+        granted = False
+        heads = {}
+        for lane in self._lanes(s):
+            q = [w for w in s.queue if self._lane(s, w) == lane]
+            if q:
+                heads[lane] = q[0]
+        # the head that has waited longer is looked at first (a stream of gates cannot starve the image
+        # head); equal: the slot's own lane
+        for lane in sorted(heads, key=lambda ln: heads[ln].since):
+            if granted:
+                continue
+            w = heads[lane]
+            if not self._room(s, lane, width):
+                continue
+            used = {h.seat for h in s.holders}
+            seats = [i for i in range(self._cap(s, width)) if i not in used]
+            if not w.any_seat and (self.enforce or w.client_lock):
+                seats = [i for i in seats if i == 0]  # a `--fd` client can only lock the slot's own file
+            if not seats:
+                continue  # FIFO: the head waits for its seat and so does everyone behind it in its lane
+            block = self._memory_block(s, w)
+            if block:
+                if lane == IMAGE_LANE:
+                    s.image_block = block
+                else:
+                    s.mem_block = block
+                continue  # FIFO: the head waits for memory and so does everyone behind it in its lane
             h = Holder(
                 w.project, w.label, w.pid, now, "job", self._start(w.pid), client_lock=w.client_lock,
-                job_kind=w.kind, key=w.key,
+                job_kind=w.kind, key=w.key, seat=seats[0], peak_mb=w.peak_mb,
             )  # fmt: skip
             if not self._take(s, h):
-                return
-            s.queue.pop(0)
-            s.holder = h
+                continue
+            s.queue.remove(w)
+            s.holders.append(h)
+            granted = True
             self._ev(
                 "slot_acquire", "granted", "slot granted", s, "agent", w.project, w.pid, after=h.line(),
                 key=w.key,
@@ -380,55 +467,226 @@ class SlotManager:
                     w.admitted[0], "granted", w.admitted[1], s, "agent", w.project, w.pid,
                     after=h.line(), key=w.key,
                 )  # fmt: skip
-            return
+
+    # ---- the image lane (ILM-60) -------------------------------------------------------------------
+
+    def _image_running(self) -> bool:
+        return any(h.kind == "job" and h.job_kind == "image" for h in self.slots["heavy"].holders)
+
+    def _lane_on(self, s: Slot) -> bool:
+        return s.name == "heavy" and bool(self.image_lane())
+
+    def _lane(self, s: Slot, w: Waiter) -> str:
+        """The lane of a waiter: image jobs have their own queue while `[image] separate_slot` is on."""
+        return IMAGE_LANE if self._lane_on(s) and w.kind == "image" else s.name
+
+    def _lanes(self, s: Slot) -> list[str]:
+        return [s.name, IMAGE_LANE] if self._lane_on(s) else [s.name]
+
+    def _is_image(self, s: Slot, h: Holder) -> bool:
+        return self._lane_on(s) and h.kind == "job" and h.job_kind == "image"
+
+    def _cap(self, s: Slot, width: int) -> int:
+        """How many holders the slot may have in all: its width, plus the image lane's one while no slot
+        back-off is active (the back-off leaves no room beside a running job, whichever lane starts)."""
+        return width + (1 if self._lane_on(s) and not self.backoff() else 0)
+
+    def _room(self, s: Slot, lane: str, width: int) -> bool:
+        """Does a waiter of `lane` fit now: its lane has a seat (the image lane 1, the other the width) and
+        the slot has fewer holders than its cap."""
+        if lane == IMAGE_LANE and self.backoff() and self._compile_jobs():
+            return False  # under back-off no image job starts beside a running job of the compile slot
+        images = sum(1 for h in s.holders if self._is_image(s, h))
+        mine = images if lane == IMAGE_LANE else len(s.holders) - images
+        limit = 1 if lane == IMAGE_LANE else width
+        return mine < limit and len(s.holders) < self._cap(s, width)
+
+    def _cfg(self, s: Slot) -> CompileConfig:
+        return self.heavy_cfg if s.name == "heavy" else self.compile_cfg
+
+    def _expected(self, s: Slot, project: str, label: str) -> float:
+        """The expected peak of (project, label) in this slot: learned, else the slot's `default_peak_mb`."""
+        cfg = self._cfg(s)
+        learned = self.heavy_peak if s.name == "heavy" else self.expected_peak
+        peak = learned(project, label, cfg.history, cfg.percentile)
+        return float(cfg.default_peak_mb if peak is None else peak)
+
+    def _growth(self, s: Slot, h: Holder) -> float:
+        """What a running holder may still add: its admitted peak less its scope's `memory.current` (the
+        whole peak before `loadctl run` bound a scope, or when it cannot be read), never below 0. A holder
+        without a recorded peak (restored from a state file written before ILM-55 / ILM-58, or granted while
+        the admission was off) gets its expected peak now (`default_peak_mb` without history), never 0."""
+        if h.peak_mb is None:
+            h.peak_mb = self._expected(s, h.project, h.label)
+        text = self.fs.cgroup(h.cgroup, "memory.current") if h.cgroup else None
+        try:
+            used = int(text.strip()) / 2**20 if text else 0.0
+        except ValueError:
+            used = 0.0
+        return max(0.0, h.peak_mb - used)
+
+    def _running(self, s: Slot, w: Waiter | None = None) -> list[tuple[Slot, Holder]]:
+        """The (slot, holder) pairs whose remaining growth is reserved for a waiter: every job holder of the
+        slot. An image job (image lane on) is a second seat beside a job of the compile slot too, so for it
+        the job holders of both slots count (ILM-60)."""
+        out = [(s, h) for h in s.holders if h.kind == "job"]
+        if w is not None and self._lane(s, w) == IMAGE_LANE:
+            c = self.slots["compile"]
+            out += [(c, h) for h in c.holders if h.kind == "job"]
+        return out
+
+    def _legacy_compile(self, s: Slot, w: Waiter | None) -> bool:
+        """An image waiter beside a legacy holder of the compile lock (a holder the daemon knows of, not
+        its job): no growth to read, so it is reserved at the compile slot's `default_peak_mb`."""
+        if w is None or self._lane(s, w) != IMAGE_LANE:
+            return False
+        c = self.slots["compile"]
+        return bool(c.legacy) and not any(h.seat == 0 for h in c.holders)
+
+    def _compile_jobs(self) -> bool:
+        """Does a job (or a legacy holder) run in the compile slot."""
+        c = self.slots["compile"]
+        return any(h.kind == "job" for h in c.holders) or bool(c.legacy)
+
+    def _slice_short(self, s: Slot, project: str, peak: float, running: list) -> dict | None:
+        """The slice-headroom check: None when the project's slice (and every capped dash-prefix parent) has
+        room for `peak` beside what the running holders of the slot in that slice may still add, or no cap
+        applies; else the tightest slice. `never`: the peak exceeds a cap itself."""
+        caps = self.slice_caps(project)
+        if not caps:
+            return None
+        units = {}  # unit -> the reserved growth of running holders inside it (same project or nested)
+        for sl, h in running:
+            g = self._growth(sl, h)
+            for c in self.slice_caps(h.project):
+                units[c["unit"]] = units.get(c["unit"], 0.0) + g
+        rows = [(c["cap_mb"] - c["usage_mb"] - units.get(c["unit"], 0.0), c) for c in caps]
+        free, c = min(rows, key=lambda r: r[0])
+        if free >= peak:
+            return None
+        low_cap = min(caps, key=lambda c: c["cap_mb"])
+        never = peak > low_cap["cap_mb"]
+        if never:  # name the cap that can never hold it
+            c = low_cap
+        return {"unit": c["unit"], "cap": c["cap_mb"], "used": c["usage_mb"],
+                "room": max(0, c["cap_mb"] - c["usage_mb"]), "reserved": round(units.get(c["unit"], 0.0)),
+                "never": never}  # fmt: skip
+
+    @staticmethod
+    def _plus(s: Slot, reserved: float) -> str:
+        what = "heavy jobs" if s.name == "heavy" else "compiles"
+        return f" + {reserved:.0f} MB reserved for running {what}" if reserved >= 1 else ""
 
     def _memory_block(self, s: Slot, w: Waiter) -> dict | None:
-        """Compile admission: why the head waiter `w` may not start now (None = admit). A compile needs
-        MemAvailable >= its expected peak + the memory guard's low floor. A crate whose need exceeds
-        MemTotal can never be met; it is admitted when no other build work runs (`compile_admitted_idle`)."""
-        cfg = self.compile_cfg
-        if s.name != "compile" or not cfg.memory_admission or w.kind != "compile":
+        """Memory admission: why the head waiter `w` may not start now (None = admit). It needs both
+        MemAvailable >= its expected peak + the memory guard's low floor (host) and room for its expected peak
+        under its project's slice cap (slice: cap - memory.current, the tightest of its slice and capped
+        dash-prefix parents). Both also reserve what each running holder may still add (its admitted peak
+        less its scope's memory.current; for the slice only holders inside that slice). A need that can
+        never be met (more than MemTotal, a peak above the cap) is admitted when no other build work runs
+        (`<slot>_admitted_idle`); any wait ends after `max_memory_wait_s` (`<slot>_admitted_timeout`).
+
+        Compile: a waiter of kind `compile` with `[compile] memory_admission` on. Heavy (ILM-58): every waiter
+        with `[heavy] memory_admission` on, and, whatever the flag, every waiter that would start beside a
+        running heavy job (a second seat). That one has neither the idle escape nor the timeout: it never
+        has to start beside the other, it starts on its own once the running one has ended."""
+        cfg, running = self._cfg(s), self._running(s, w)
+        legacy = self._legacy_compile(s, w)
+        if s.name == "heavy":
+            strict = bool(running) or legacy
+            on = cfg.memory_admission or strict
+        else:
+            on, strict = cfg.memory_admission and w.kind == "compile", False
+        if not on:
+            w.peak_mb = None
             return None
-        mem = self.memory()
-        if mem is None:
-            return None  # no sample yet: nothing to compare with
-        avail, total, low = mem
-        peak = self.expected_peak(w.project, w.label, cfg.history, cfg.percentile)
-        peak = float(cfg.default_peak_mb if peak is None else peak)
-        need = peak + low
+        peak = w.peak_mb = self._expected(s, w.project, w.label)
+        host = None
+        if (mem := self.memory()) is None and strict:  # fail closed: no second heavy job without a sample
+            empty = dict.fromkeys(("needs_mb", "free_mb", "reserved_mb", "slice_cap_mb", "slice_used_mb"))
+            return {"pid": w.pid, "project": w.project, "label": w.label, "peak_mb": round(peak), **empty,
+                    "reason": "waiting for the first memory sample", "admission": "host"}  # fmt: skip
+        if mem is not None:  # no sample yet: nothing to compare with
+            avail, total, low = mem
+            reserved = sum(self._growth(sl, h) for sl, h in running)
+            if legacy:
+                reserved += self.compile_cfg.default_peak_mb
+            if avail < peak + low + reserved:
+                host = {"need": peak + low, "reserved": reserved, "avail": avail, "total": total,
+                        "never": peak + low > total}  # fmt: skip
+        sl = self._slice_short(s, w.project, peak, running)
+        if host is None and sl is None:
+            w.admitted, w.mem_since, w.mem_noted, w.slice_noted = None, None, False, False
+            return None
         now = self.clock()
-        if avail >= need:
-            w.admitted, w.mem_since, w.mem_noted = None, None, False
-            return None
-        if w.mem_since is None:
+        if w.mem_since is None and not strict:  # the timeout clock counts only a wait it can end
             w.mem_since = now
-        waited = now - w.mem_since
-        if need > total and not self.work_running(w.pid):
-            why = f"needs ~{need:.0f} MB, more than the {total} MB of the host"
-            w.admitted = ("compile_admitted_idle", f"{why}; admitted, no other build work runs")
+        waited = 0.0 if w.mem_since is None else now - w.mem_since
+        if (
+            not strict and (host is None or host["never"]) and (sl is None or sl["never"])
+            and not self.work_running(w.pid)
+        ):  # fmt: skip
+            whys = (
+                [f"needs ~{host['need']:.0f} MB, more than the {host['total']} MB of the host"]
+                if host
+                else []
+            )
+            if sl:
+                whys.append(f"needs ~{peak:.0f} MB, more than the {sl['cap']} MB cap of {sl['unit']}")
+            w.admitted = (f"{s.name}_admitted_idle", f"{'; '.join(whys)}; admitted, no other build work runs")
             return None
-        if waited >= cfg.max_memory_wait_s:
+        hneed = f"needs ~{host['need']:.0f} MB{self._plus(s, host['reserved'])}" if host else ""
+        sneed = f"needs ~{peak:.0f} MB{self._plus(s, sl['reserved'])}" if sl else ""
+        if not strict and waited >= cfg.max_memory_wait_s:
+            short = (
+                f"{hneed}, {host['avail']} MB free" if host
+                else f"{sneed}, {sl['room']} MB free in {sl['unit']} (cap {sl['cap']} MB)"
+            )  # fmt: skip
             w.admitted = (
-                "compile_admitted_timeout",
-                f"needs ~{need:.0f} MB, {avail} MB free after {int(waited)} s "
-                f"(max_memory_wait_s {cfg.max_memory_wait_s}): admitted anyway",
+                f"{s.name}_admitted_timeout",
+                f"{short} after {int(waited)} s (max_memory_wait_s {cfg.max_memory_wait_s}): admitted anyway",
             )
             return None
         w.admitted = None
         mins = max(1, -(-int(cfg.max_memory_wait_s - waited) // 60))
-        reason = f"waiting for memory: needs ~{need:.0f} MB, {avail} MB free, admitted anyway in {mins} min"
-        if not w.mem_noted:
-            w.mem_noted = True
+        tail = (
+            "; a second heavy job starts only when it fits" if strict else f", admitted anyway in {mins} min"
+        )
+        block = {"pid": w.pid, "project": w.project, "label": w.label, "peak_mb": round(peak)}
+        if host:
+            reason = f"waiting for memory: {hneed}, {host['avail']} MB free{tail}"
+            if not w.mem_noted:
+                w.mem_noted = True
+                self._ev(
+                    f"{s.name}_wait_memory", "waiting", reason, s, "agent", w.project, w.pid, key=w.key,
+                    reserved_mb=round(host["reserved"]) or None,
+                )  # fmt: skip
+            return {**block, "reason": reason, "admission": "host",
+                    "needs_mb": round(host["need"] + host["reserved"]), "free_mb": host["avail"],
+                    "reserved_mb": round(host["reserved"]), "slice_cap_mb": None,
+                    "slice_used_mb": None}  # fmt: skip
+        if sl["never"] and not strict:
+            reason = (f"waiting for slice memory: needs ~{peak:.0f} MB, more than the {sl['cap']} MB cap of "
+                      f"{sl['unit']} ({sl['used']} MB used): admitted when no other build work runs, "
+                      f"else in {mins} min")  # fmt: skip
+        else:
+            reason = (f"waiting for slice memory: {sneed}, {sl['room']} MB free in "
+                      f"{sl['unit']} (cap {sl['cap']} MB, {sl['used']} MB used){tail}")  # fmt: skip
+        if not w.slice_noted:
+            w.slice_noted = True
             self._ev(
-                "compile_wait_memory", "waiting", reason, s, "agent", w.project, w.pid, key=w.key
+                f"{s.name}_wait_slice", "waiting", reason, s, "agent", w.project, w.pid, key=w.key,
+                unit=sl["unit"], cap_mb=sl["cap"], usage_mb=sl["used"], need_mb=round(peak),
+                reserved_mb=sl["reserved"],
             )  # fmt: skip
-        return {"pid": w.pid, "project": w.project, "label": w.label, "reason": reason,
-                "needs_mb": round(need), "free_mb": avail, "peak_mb": round(peak)}  # fmt: skip
+        return {**block, "reason": reason, "admission": "slice", "needs_mb": round(peak) + sl["reserved"],
+                "free_mb": sl["room"], "reserved_mb": sl["reserved"], "slice_cap_mb": sl["cap"],
+                "slice_used_mb": sl["used"]}  # fmt: skip
 
     def _block_reason(self, s: Slot, pid: int, project: str, label: str) -> dict:
-        b = s.mem_block
-        if b and (b["pid"], b["project"], b["label"]) == (pid, project, label):
-            return {"reason": b["reason"]}
+        for b in (s.mem_block, s.image_block):
+            if b and (b["pid"], b["project"], b["label"]) == (pid, project, label):
+                return {"reason": b["reason"], "admission": b["admission"]}
         return {}
 
     def _start(self, pid: int) -> int | None:
@@ -478,17 +736,25 @@ class SlotManager:
         return None
 
     @staticmethod
-    def _watch_key(s: Slot) -> tuple | None:
-        """What is watched for CPU progress: the holder's job scope when it has one, else the holder pid's
-        process tree (also a legacy holder named by its holder line). None: free, or an owner hold."""
+    def _watch_keys(s: Slot) -> dict[int, tuple]:
+        """What is watched for CPU progress, per seat: a job holder's scope when it has one, else its pid's
+        process tree; seat 0 without a holder of ours watches a legacy holder named by its holder line. An
+        owner hold is not watched."""
+        out = {}
+        for h in s.holders:
+            if h.kind == "job":
+                out[h.seat] = (
+                    ("scope", h.cgroup, h.scope) if h.scope and h.cgroup else ("pid", h.pid, h.start)
+                )
+        if not s.holders and s.legacy and s.legacy.get("pid"):
+            out[0] = ("legacy", s.legacy["pid"], s.legacy.get("since"))
+        return out
+
+    def _watch_key(self, s: Slot) -> tuple | None:
+        """The watch key of the first holder (or the legacy holder)."""
+        keys = self._watch_keys(s)
         h = s.holder
-        if h is not None and h.kind == "job":
-            if h.scope and h.cgroup:
-                return ("scope", h.cgroup, h.scope)
-            return ("pid", h.pid, h.start)
-        if h is None and s.legacy and s.legacy.get("pid"):
-            return ("legacy", s.legacy["pid"], s.legacy.get("since"))
-        return None
+        return keys.get(h.seat if h else 0)
 
     def _read_cpu(self, key: tuple) -> float | None:
         base = self._scope_cpu(key[1]) if key[0] == "scope" else self._tree_cpu(key[1])
@@ -497,26 +763,25 @@ class SlotManager:
         return base + (self.docker_cpu(key) if self.docker_cpu else 0.0)  # Docker CPU the jobs caused
 
     def _sample_progress(self, s: Slot, now: float) -> None:
-        key = self._watch_key(s)
-        if key is None:
-            s.progress = None
-            return
-        p = s.progress
-        if p is not None and p.key != key:
-            p = None  # another holder: a new observation
-        if p is not None and now - p.at < PROGRESS_SAMPLE_S:
-            return
-        cpu = self._read_cpu(key)
-        if p is None:
-            p = s.progress = Progress(key, now)
-        p.at, p.known = now, cpu is not None
-        if cpu is None:
-            return  # unreadable: unknown, never stuck; the last good reading stays the baseline
-        if p.cpu is None:
-            p.progress_t = now  # the observation starts here
-        elif cpu < p.cpu or (cpu - p.cpu) / max(now - p.cpu_t, 1e-9) >= PROGRESS_MIN_CORES:
-            p.progress_t = now  # a falling total means processes came and went: that is activity
-        p.cpu, p.cpu_t = cpu, now
+        keys = self._watch_keys(s)
+        s.progress = {seat: p for seat, p in s.progress.items() if seat in keys}
+        for seat, key in keys.items():
+            p = s.progress.get(seat)
+            if p is not None and p.key != key:
+                p = None  # another holder: a new observation
+            if p is not None and now - p.at < PROGRESS_SAMPLE_S:
+                continue
+            cpu = self._read_cpu(key)
+            if p is None:
+                p = s.progress[seat] = Progress(key, now)
+            p.at, p.known = now, cpu is not None
+            if cpu is None:
+                continue  # unreadable: unknown, never stuck; the last good reading stays the baseline
+            if p.cpu is None:
+                p.progress_t = now  # the observation starts here
+            elif cpu < p.cpu or (cpu - p.cpu) / max(now - p.cpu_t, 1e-9) >= PROGRESS_MIN_CORES:
+                p.progress_t = now  # a falling total means processes came and went: that is activity
+            p.cpu, p.cpu_t = cpu, now
 
     def _nested_alive(self, n: Nested) -> bool:
         st = parse_stat(self.stat_reader(n.pid))
@@ -578,12 +843,12 @@ class SlotManager:
     def _who(hold: dict) -> str:
         return OWNER_ORIGIN if hold["origin"] == OWNER_ORIGIN else "system"
 
-    def _release(self, s: Slot, reason: str, principal: str = "system") -> None:
-        h, s.holder = s.holder, None
-        s.nested.clear()  # bookkeeping of the ended holder only: the real slot is gone with it
-        self._unlock(s)  # the holder file stays: legacy scripts never delete it either
-        if h:
-            self._ev("slot_release", "released", reason, s, principal, h.project, h.pid, before=h.line())
+    def _release(self, s: Slot, h: Holder, reason: str, principal: str = "system") -> None:
+        s.holders.remove(h)
+        s.nested = [n for n in s.nested if n.seat != h.seat]  # the ended holder's bookkeeping only
+        if h.kind == "hold":
+            self._unlock(s)  # the holder file stays: legacy scripts never delete it either
+        self._ev("slot_release", "released", reason, s, principal, h.project, h.pid, before=h.line())
 
     def set_enforce(self, enforce: bool) -> None:
         """Change `enforce` live. A daemon-owned hold is brought to the state a restart would give: the
@@ -593,24 +858,25 @@ class SlotManager:
             return
         self.enforce = enforce
         for s in self.slots.values():
-            if s.holder is not None and s.holder.kind == "hold":
-                self._release(s, f"released: enforce {'on' if enforce else 'off'} (reload)")
+            for h in [h for h in s.holders if h.kind == "hold"]:
+                self._release(s, h, f"released: enforce {'on' if enforce else 'off'} (reload)")
             if s.hold:
                 self._advance(s)
 
     def tick(self) -> bool:
-        """Release holders whose ref is gone, drop dead waiters, hand out free slots."""
+        """Release holders whose ref is gone, drop dead waiters, hand out free seats."""
         now, n = self.clock(), len(self.events)
         for s in self.slots.values():
-            if s.holder and not s.holder.ref.alive(self.stat_reader, self.scope_reader):
-                self._release(s, "released: holder exited")
-            elif s.holder and s.holder.scope and not s.holder.orphan and not self._alive(s.holder.pid):
-                s.holder.orphan = True  # the client died but its scope runs, so the slot stays held
-                self._ev(
-                    "slot_holder_orphaned", "orphaned",
-                    f"client pid {s.holder.pid} is gone, scope {s.holder.scope} still runs: slot stays held",
-                    s, project=s.holder.project, pid=s.holder.pid, before=s.holder.line(),
-                )  # fmt: skip
+            for h in list(s.holders):
+                if not h.ref.alive(self.stat_reader, self.scope_reader):
+                    self._release(s, h, "released: holder exited")
+                elif h.scope and not h.orphan and not self._alive(h.pid):
+                    h.orphan = True  # the client died but its scope runs, so the slot stays held
+                    self._ev(
+                        "slot_holder_orphaned", "orphaned",
+                        f"client pid {h.pid} is gone, scope {h.scope} still runs: slot stays held",
+                        s, project=h.project, pid=h.pid, before=h.line(),
+                    )  # fmt: skip
             s.nested = [n for n in s.nested if self._nested_alive(n)]
             for w in [w for w in s.queue if not self._alive(w.pid) or self._stale(w, now)]:
                 s.queue.remove(w)
@@ -628,41 +894,51 @@ class SlotManager:
 
     # ---- operations ------------------------------------------------------------------------------
 
-    def _granted(self, s: Slot, reply: dict) -> dict:
-        """For a client that holds the real lock: which lock to take and which holder line to write."""
-        h = s.holder
+    def _granted(self, s: Slot, h: Holder, reply: dict) -> dict:
+        """For a client that holds the real lock: which lock to take and which holder line to write (its
+        seat's files)."""
         out = {**reply, "status": "granted", "holder": h.line()}
         if self.enforce or h.client_lock:
+            lock, holder_file = s.seat_files(h.seat)
             out |= {
-                "lock_path": self.fs.lock_path(s.lock),
-                "holder_path": self.fs.lock_path(s.holder_file),
+                "lock_path": self.fs.lock_path(lock),
+                "holder_path": self.fs.lock_path(holder_file),
                 "holder_line": h.line(),
             }
         return out
 
     def _describe(self, s: Slot) -> str:
-        if s.holder:
-            return s.holder.line()
+        if s.holders:
+            return ", ".join(h.line() for h in s.holders)
         if s.legacy and s.legacy["line"]:
             return s.legacy["line"]
         return "unknown"
 
+    def _mine(self, s: Slot, pid: int, project: str, label: str) -> Holder | None:
+        return next(
+            (
+                h
+                for h in s.holders
+                if h.kind == "job" and (h.pid, h.project, h.label) == (pid, project, label)
+            ),
+            None,
+        )
+
     def acquire(self, name: str, project: str, label: str, pid: int, wait: bool, timeout_s=None,
                 client_lock: bool = False, peer_pid: int | None = None, kind: str | None = None,
-                key: str | None = None) -> dict:  # fmt: skip
+                key: str | None = None, any_seat: bool = False) -> dict:  # fmt: skip
         s, now = self.slots[name], self.clock()
-        h = s.holder
         reply = {"ok": True, "slot": name, "who": f"{project} {label}"}
-        if h and h.kind == "job" and (h.pid, h.project, h.label) == (pid, project, label):
-            return self._granted(s, reply)
-        if h and h.kind == "job":  # a request from below the holder never waits for it (re-entrant)
+        if h := self._mine(s, pid, project, label):
+            return self._granted(s, h, reply)
+        for h in [h for h in s.holders if h.kind == "job"]:  # from below a holder: never waits (re-entrant)
             nested = {"status": "granted", "nested": True, "holder": h.line()}
-            if any((n.pid, n.project, n.label) == (pid, project, label) for n in s.nested):
+            if any((n.pid, n.project, n.label, n.seat) == (pid, project, label, h.seat) for n in s.nested):
                 return {**reply, **nested}
             via = self._ancestor_holder(h, [pid, peer_pid])
             if via:
                 s.queue = [w for w in s.queue if (w.pid, w.project, w.label) != (pid, project, label)]
-                s.nested.append(Nested(project, label, pid, self._start(pid), now))
+                s.nested.append(Nested(project, label, pid, self._start(pid), now, h.seat))
                 self._ev(
                     "slot_acquire", "nested", f"nested under holder {h.line()} (ancestor: {via})", s,
                     "agent", project, pid, after=h.line(), key=key,
@@ -676,15 +952,14 @@ class SlotManager:
             if timeout_s is not None:
                 w.deadline = now + timeout_s
         w.seen = now
-        w.client_lock = client_lock
+        w.client_lock, w.any_seat = client_lock, any_seat
         w.kind, w.key = kind or w.kind, key or w.key
         if w.deadline is not None and now > w.deadline:
             s.queue.remove(w)
             return {**reply, "status": "timeout", "holder": self._describe(s)}
         self._advance(s)
-        h = s.holder
-        if h and h.kind == "job" and (h.pid, h.project, h.label) == (pid, project, label):
-            return self._granted(s, reply)
+        if h := self._mine(s, pid, project, label):
+            return self._granted(s, h, reply)
         if not wait:
             if fresh:
                 s.queue.remove(w)
@@ -695,7 +970,7 @@ class SlotManager:
                 "slot_acquire", "queued", f"queued behind {self._describe(s)}", s, "agent", project, pid,
                 key=key,
             )  # fmt: skip
-        return {**reply, "status": "queued", "position": s.queue.index(w) + 1, "holder": self._describe(s),
+        return {**reply, "status": "queued", "position": self._position(s, w), "holder": self._describe(s),
                 **self._block_reason(s, pid, project, label)}  # fmt: skip
 
     def release(self, name: str, pid: int) -> dict:
@@ -706,8 +981,8 @@ class SlotManager:
         if mine:  # nested grants first, the most recent one (LIFO): the real slot stays bound
             del s.nested[mine[-1]]
             return {"ok": True, "slot": name, "released": True, "nested": True}
-        if s.holder and s.holder.kind == "job" and s.holder.pid == pid:
-            self._release(s, "released: explicit release", "agent")
+        if h := s.holder_of(pid):
+            self._release(s, h, "released: explicit release", "agent")
             released = True
         s.queue = [w for w in s.queue if w.pid != pid]
         self._advance(s)
@@ -717,8 +992,8 @@ class SlotManager:
                    kind: str | None = None, key: str | None = None,
                    since: float | None = None) -> bool:  # fmt: skip
         """`loadctl run` (pid `owner_pid`) holds the slot: bind it to the job scope from now on."""
-        h = self.slots[name].holder
-        if not (h and h.kind == "job" and h.pid == owner_pid):
+        h = self.slots[name].holder_of(owner_pid)
+        if h is None:
             return False
         h.scope, h.cgroup, h.job_pid, h.job_start = scope, cgroup, job_pid, self._start(job_pid)
         h.job_kind, h.key = kind or h.job_kind, key or h.key
@@ -745,8 +1020,8 @@ class SlotManager:
             if s.hold is None or s.hold["origin"] != origin:
                 continue
             hold, s.hold = s.hold, None
-            if s.holder and s.holder.kind == "hold":
-                self._release(s, "released: hold off", self._who(hold))
+            for h in [h for h in s.holders if h.kind == "hold"]:
+                self._release(s, h, "released: hold off", self._who(hold))
             self._ev("hold", "cleared", hold["reason"], s, self._who(hold))
             cleared.append(n)
             self._advance(s)
@@ -767,6 +1042,14 @@ class SlotManager:
 
     # ---- reading and persistence -----------------------------------------------------------------
 
+    def _idle_s(self, s: Slot, seat: int, now: float) -> int | None:
+        p = s.progress.get(seat)
+        return int(now - p.progress_t) if p and p.known and p.progress_t is not None else None
+
+    @staticmethod
+    def _is_stuck(held_s: int | None, idle_s: int | None) -> bool:
+        return held_s is not None and held_s > STUCK_S and idle_s is not None and idle_s >= STUCK_IDLE_S
+
     def summary(self) -> dict:
         now, out = self.clock(), {}
         for n, s in self.slots.items():
@@ -779,8 +1062,14 @@ class SlotManager:
             else:
                 state, holder, source, since = "free", None, None, None
             held_s = int(now - since) if since is not None else None
-            p = s.progress
-            idle_s = int(now - p.progress_t) if p and p.known and p.progress_t is not None else None
+            idle_s = self._idle_s(s, h.seat if h else 0, now)
+            seats = [
+                {"seat": x.seat, "holder": x.line(), "key": x.key if x.kind == "job" else None,
+                 "url": key_url(self.url_template, x.key) if x.kind == "job" else None,
+                 "held_since": _stamp(x.since), "held_s": int(now - x.since),
+                 "idle_s": self._idle_s(s, x.seat, now)}
+                for x in s.holders
+            ]  # fmt: skip
             out[n] = {
                 "key": h.key if h and h.kind == "job" else None,
                 "url": key_url(self.url_template, h.key) if h and h.kind == "job" else None,
@@ -793,38 +1082,70 @@ class SlotManager:
                 "held_since": _stamp(since) if since is not None else None,
                 "held_s": held_s,
                 "idle_s": idle_s,
-                "stuck": held_s is not None
-                and held_s > STUCK_S
-                and idle_s is not None
-                and idle_s >= STUCK_IDLE_S,
+                "stuck": self._is_stuck(held_s, idle_s)
+                or any(self._is_stuck(x["held_s"], x["idle_s"]) for x in seats),
                 "hold": s.hold["reason"] if s.hold else None,
                 "hold_origin": s.hold["origin"] if s.hold else None,
-                **({"memory_admission": self.compile_cfg.memory_admission} if n == "compile" else {}),
+                "memory_admission": self._cfg(s).memory_admission,
+                "width": max(1, self.width(n)),
+                "image_lane": self._lane_on(s),
+                "holders": seats,
             }
         return out
 
-    def _free_at(self, s: Slot, now: float) -> float | None:
-        """When the slot is expected free: now when it is free, the holder job's expected finish while it
-        is not overdue, else unknown (overdue, no statistics, any hold or a legacy holder). The start is the
-        bound job's registration time (the same instant as its `jobs[].eta`),
-        the grant time before it is bound."""
+    def _position(self, s: Slot, w: Waiter) -> int:
+        """1-based place in its own lane (the whole queue while the image lane is off)."""
+        lane = self._lane(s, w)
+        return [x for x in s.queue if self._lane(s, x) == lane].index(w) + 1
+
+    def _free_at(self, s: Slot, now: float, lane: str | None = None) -> float | None:
+        """When a seat is expected free: now when one is, else the earliest expected finish of a holder job
+        while it is not overdue, else unknown (overdue, no statistics, any hold or a legacy holder). The
+        start is the bound job's registration time (the same instant as its `jobs[].eta`), the grant time
+        before it is bound."""
         if s.hold:
             return None  # pending or taken: the hold gets the slot before any waiter
-        h = s.holder
-        if h is None:
-            return None if s.legacy else now
-        if h.kind != "job" or h.job_kind is None:
+        if s.legacy and not any(h.seat == 0 for h in s.holders):
             return None
-        eta, overdue = finish_estimate(h.job_since or h.since, self.expected_s(h.project, h.job_kind), now)
-        return None if overdue else eta
+        width = max(1, self.width(s.name))
+        mine = s.holders
+        if lane is None or not self._lane_on(s):
+            if len(s.holders) < width:
+                return now
+        else:  # a lane of the heavy slot: its own seat, and room in the slot as a whole
+            mine = [h for h in s.holders if self._is_image(s, h) == (lane == IMAGE_LANE)]
+            if len(mine) < (1 if lane == IMAGE_LANE else width):
+                if len(s.holders) < self._cap(s, width):
+                    return now
+                mine = s.holders  # the slot is full: whichever ends first frees the room
+        ends = []
+        for h in mine:
+            if h.kind != "job" or h.job_kind is None:
+                return None
+            eta, overdue = finish_estimate(
+                h.job_since or h.since, self.expected_s(h.project, h.job_kind), now
+            )
+            if overdue or eta is None:
+                return None
+            ends.append(eta)
+        return min(ends) if ends else None
 
     def _waiters(self, s: Slot, now: float) -> list[dict]:
         expected = [self.expected_s(w.project, w.kind) if w.kind else None for w in s.queue]
-        starts = queue_starts(self._free_at(s, now), expected)
-        b = s.mem_block if s.name == "compile" else None
+        lanes = [self._lane(s, w) for w in s.queue]
+        starts: list[float | None] = [None] * len(s.queue)
+        place = [0] * len(s.queue)  # 1-based place in the lane
+        for lane in dict.fromkeys(lanes):
+            idx = [i for i, ln in enumerate(lanes) if ln == lane]
+            for n, (i, t) in enumerate(
+                zip(idx, queue_starts(self._free_at(s, now, lane), [expected[i] for i in idx]), strict=True),
+                1,
+            ):
+                starts[i], place[i] = t, n
         return [
             {
-                "position": i,
+                "position": place[i],
+                "lane": lanes[i],
                 "project": w.project,
                 "label": w.label,
                 "kind": w.kind,
@@ -835,15 +1156,28 @@ class SlotManager:
                 "wait_s": max(0, int(now - w.since)),
                 "expected_s": e,
                 "eta": None if t is None else _stamp(t),
-                **(self._mem_fields(b, w) if s.name == "compile" else {}),
+                **self._mem_fields([s.mem_block, s.image_block], w),
             }
-            for i, (w, e, t) in enumerate(zip(s.queue, expected, starts, strict=True), 1)
+            for i, (w, e, t) in enumerate(zip(s.queue, expected, starts, strict=True))
         ]
 
     @staticmethod
-    def _mem_fields(b: dict | None, w: Waiter) -> dict:
-        mine = b is not None and (b["pid"], b["project"], b["label"]) == (w.pid, w.project, w.label)
-        keys = ("reason", "needs_mb", "free_mb", "peak_mb")
+    def _mem_fields(blocks: list[dict | None], w: Waiter) -> dict:
+        b = next(
+            (x for x in blocks if x and (x["pid"], x["project"], x["label"]) == (w.pid, w.project, w.label)),
+            None,
+        )
+        mine = b is not None
+        keys = (
+            "reason",
+            "admission",
+            "needs_mb",
+            "free_mb",
+            "peak_mb",
+            "reserved_mb",
+            "slice_cap_mb",
+            "slice_used_mb",
+        )
         return {k: (b[k] if mine else None) for k in keys}
 
     def queues(self) -> dict:
@@ -853,13 +1187,12 @@ class SlotManager:
         }
 
     def to_state(self) -> dict:
-        return {
-            n: {
-                "holder": asdict(s.holder) if s.holder and s.holder.kind == "job" else None,
-                "hold": s.hold,
-            }
-            for n, s in self.slots.items()
-        }
+        """Job holders (`holder`: the first, as before ILM-55; `holders`: all of them) and the hold."""
+        out = {}
+        for n, s in self.slots.items():
+            jobs = [asdict(h) for h in s.holders if h.kind == "job"]
+            out[n] = {"holder": jobs[0] if jobs else None, "holders": jobs, "hold": s.hold}
+        return out
 
     def restore(self, raw: dict) -> None:
         """Re-adopt saved holders whose ref is alive (same pid and start time); restore holds."""
@@ -875,23 +1208,27 @@ class SlotManager:
                         "since": float(hd["since"]),
                         "origin": str(hd["origin"]),
                     }
-                if not saved.get("holder"):
-                    continue
-                h = Holder(**saved["holder"])
+                rows = saved.get("holders")
+                if not isinstance(rows, list):  # a state file from before ILM-55
+                    rows = [saved["holder"]] if saved.get("holder") else []
+                holders = [Holder(**r) for r in rows]
             except (KeyError, TypeError, ValueError):
                 log.warning("ignoring unreadable saved slot %s", n)
                 continue
-            if not h.ref.alive(self.stat_reader, self.scope_reader):
+            for h in holders:
+                if any(x.seat == h.seat for x in s.holders):
+                    continue  # one holder per seat
+                if not h.ref.alive(self.stat_reader, self.scope_reader):
+                    self._ev(
+                        "slot_release", "released", "released: holder exited (daemon was down)", s,
+                        project=h.project, pid=h.pid, before=h.line(),
+                    )  # fmt: skip
+                    continue
+                s.holders.append(h)  # the client's lock is untouched; only the bookkeeping is re-attached
                 self._ev(
-                    "slot_release", "released", "released: holder exited (daemon was down)", s,
-                    project=h.project, pid=h.pid, before=h.line(),
+                    "slot_acquire", "adopted", "holder re-adopted after restart", s,
+                    project=h.project, pid=h.pid, after=h.line(),
                 )  # fmt: skip
-                continue
-            s.holder = h  # the client's lock is untouched; only the bookkeeping is re-attached
-            self._ev(
-                "slot_acquire", "adopted", "holder re-adopted after restart", s,
-                project=h.project, pid=h.pid, after=h.line(),
-            )  # fmt: skip
         for s in self.slots.values():
             if s.hold:
                 self._advance(s)  # a saved hold takes its free slot now

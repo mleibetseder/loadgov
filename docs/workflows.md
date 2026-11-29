@@ -46,7 +46,7 @@ workflow that is refused because of a `uses:` (`refused-uses.yml`).
 | `defaults.run` | `shell` (`bash`, `sh`, `python`), `working-directory`, at workflow and job level | other `defaults` keys; other shells (`pwsh`, `cmd`, custom templates) | `python` runs `python3` |
 | `permissions`, `concurrency`, `run-name`, `environment` | accepted | | ignored with a note: there is no token, the lanes serialise work, no deployment environments |
 | `jobs.<id>` | `name`, `needs` (string or list; cycles and unknown jobs refused), `runs-on` (section 5), `env`, `if`, `timeout-minutes`, `continue-on-error`, `strategy`, `steps`, `defaults` | `container`, `services`, `uses` (reusable workflows), `secrets`, `outputs`, anything else | |
-| `strategy` | `matrix` of `key: [scalar, ...]` with `include` and `exclude` (Actions' rules; at most 256 jobs per matrix and 1024 job instances per workflow; the product of the key lists is checked before anything is expanded and may not exceed 4096; at most 256 include and exclude entries), `max-parallel` | a matrix from an expression (`fromJSON`), nested values | `fail-fast` is accepted and ignored: every combination runs to its end |
+| `strategy` | `matrix` of `key: [scalar, ...]` with `include` and `exclude` (Actions' rules; at most 256 jobs per matrix and 1024 job instances per workflow; the product of the key lists is checked before anything is expanded and may not exceed 4096, and the sum over all jobs of a workflow may not exceed 16384, checked as each matrix is read; at most 256 include and exclude entries), `max-parallel` | a matrix from an expression (`fromJSON`), nested values | `fail-fast` is accepted and ignored: every combination runs to its end |
 | `steps[]` | `name`, `id`, `run`, `shell`, `working-directory`, `env`, `if`, `continue-on-error`, `timeout-minutes`, `uses`, `with` | anything else; both or neither of `run` and `uses` | |
 | `uses` | `actions/checkout@<ref>`, `actions/setup-python@<ref>`, `actions/setup-node@<ref>` | every other action, local actions (`./x`), `docker://` | `checkout` is a no-op on the local checkout; `setup-python` and `setup-node` only assert that `python3` / `node` exist on this host (nothing is downloaded) and log the installed version; the other `with:` inputs are ignored |
 | `if` | `success()`, `failure()`, `always()`, `cancelled()`, `!`, `&&`, `\|\|`, `==`, `!=`, parentheses, string / number / `true` / `false` / `null` literals, the contexts of section 4 | every other function (`contains`, `format`, `hashFiles`, `fromJSON` ...), `<`, `>`, `[]` indexing, other contexts (`secrets`, `vars`, `inputs`, `needs`, `job`, `github.event.*` ...) | |
@@ -98,7 +98,7 @@ before the shell reads it, so a branch name, a ref, a matrix value or a step out
 a backtick or `;` becomes shell syntax. Pass such values through the environment instead: write
 `$GITHUB_REF_NAME` or `$GITHUB_REF` (the runner sets them), or put the expression in a step `env:`
 (`env: {MSG: "${{ steps.pick.outputs.msg }}"}`) and use `"$MSG"` in the script, as `examples/workflows/light-check.yml`
-does. Nesting is limited to 64 levels (YAML and expressions), at most 256 expression tokens; deeper input is
+does. Nesting is limited to 64 levels (YAML and expressions), at most 256 expression tokens (counted while reading, so a huge expression is refused in linear time); deeper input is
 refused at load.
 
 Status functions are valid in `if:` only. An unsupported expression is refused when the file is loaded, not
@@ -180,6 +180,13 @@ A run is stored by the client, not by the daemon, as plain files:
 [--json]` shows one (`--job` takes a job key or id, `--step` a number, id or name). `--json` prints the
 records below, filtered by `--job` and `--step` but with the same shape. Statuses: `queued`, `waiting for
 slot`, `running`, `success`, `failure`, `cancelled`, `skipped`.
+
+**Stale runs (ILM-48).** A run that is still not final (`queued`, `waiting for slot` or `running`) and is
+30 days old or older is *stale*: retention no longer protects it (see Retention). `loadctl runs` and
+`runs show` print it as `queued (stale, 41d)`; the JSON of the list, of `show` and of `GET /v1/runs` and
+`GET /v1/runs/{id}` carries `stale` (boolean) and `age_days` (whole days since the id's creation time) on
+every run. `status` itself never changes, so readers that switch on it keep working. Both fields are
+derived when the record is read, never stored in `run.json`.
 
 **JSON format** (`schema: 1`; fields are only ever added, so the parity comparison (ILM-26) and the UI
 (ILM-28) can rely on it). Times are UTC ISO-8601 (`2026-11-23T08:15:20Z`), durations are seconds.

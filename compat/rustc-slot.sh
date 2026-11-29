@@ -41,4 +41,4 @@ for arg in "$@"; do
   [ "$prev" = --crate-name ] && { crate=$arg; break; }
   prev=$arg
 done
-exec "$LOADCTL" run --kind compile --project "$PROJECT" --label "$crate" --headroom none -- "$rustc" "$@"
+exec "$LOADCTL" run --kind compile --no-tmpdir --project "$PROJECT" --label "$crate" --headroom none -- "$rustc" "$@"

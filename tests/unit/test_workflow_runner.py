@@ -1015,6 +1015,26 @@ def test_retention_stops_protecting_a_stale_unfinished_run(tmp_path):
     assert store.ids() == [new[1]] and old not in store.ids()
 
 
+def test_a_stale_unfinished_run_is_marked_but_retention_is_unchanged(tmp_path):
+    from loadgov.workflow.cli import format_runs
+
+    store = RunStore(str(tmp_path / "r"))
+    old = _fake_run(store, int(time.time()) - 40 * 86400, "queued", finished=False)
+    young = _fake_run(store, int(time.time()) - 5 * 86400, "queued", finished=False)
+    done = _fake_run(store, int(time.time()) - 40 * 86400 + 1, "success")
+    rows = {r["id"]: r for r in store.list_runs()}
+    assert (rows[old]["stale"], rows[old]["age_days"], rows[old]["status"]) == (True, 40, "queued")
+    assert (rows[young]["stale"], rows[young]["status"]) == (False, "queued")
+    assert rows[done]["stale"] is False  # old but final: not stale
+    assert store.load_run(old)["stale"] is True
+    assert "queued (stale, 40d)" in format_runs(list(rows.values()))
+    # the mark changes no retention rule: stale and final runs are unprotected, a young queued one is kept
+    assert not store.active(old) and store.active(young) and not store.active(done)
+    store.keep = 1
+    assert store.prune() == [old]  # the stale run is the oldest unprotected one, as before
+    assert set(store.ids()) == {done, young}
+
+
 def test_prune_survives_a_run_removed_concurrently(tmp_path, monkeypatch):
     store = RunStore(str(tmp_path / "r"), keep=1)
     for i in range(3):

@@ -10,6 +10,8 @@ from dataclasses import dataclass, field, fields, is_dataclass, replace
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from loadgov.engines import jobtmp
+
 DEFAULT_CONFIG = "/etc/loadgov/loadgov.toml"
 
 # The five tunable parameters: (min, max, step).
@@ -563,6 +565,10 @@ LIGHT_KEYS = (
     ("memory_max_mb", 1024, 128, 4096),
     ("max_runtime_s", 600, 30, 1800),
     ("max_light_per_project", 2, 1, 8),
+    # automatic routing of small gates into the lane (ILM-59); the two limits stay under the hard limits
+    ("route_max_mb", 700, 64, 4096),
+    ("route_max_s", 360, 10, 1800),
+    ("route_min_samples", 5, 3, 50),
 )
 
 
@@ -572,10 +578,15 @@ class LightConfig:
     memory_max_mb: int = 1024  # MemoryMax of the scope (MemorySwapMax is always 0)
     max_runtime_s: int = 600  # loadctl kills the scope after this long (LIGHT_OVERRUN)
     max_light_per_project: int = 2  # registered light jobs of one project
+    route_gates: bool = False  # run a gate whose learned history is small in the light lane (ILM-59)
+    route_max_mb: int = 700  # p90 memory peak at or below this
+    route_max_s: int = 360  # p90 runtime (under the CPU quota) at or below this
+    route_min_samples: int = 5  # complete endings (ok or failed) needed before a label is routed
+    route_never: tuple[str, ...] = ()  # "project:label" entries that are never routed (not safe to run twice)
 
 
 def _parse_light(raw) -> LightConfig:
-    names = [k[0] for k in LIGHT_KEYS]
+    names = [k[0] for k in LIGHT_KEYS] + ["route_gates", "route_never"]
     if not isinstance(raw, dict) or set(raw) - set(names):
         raise ConfigError(f"light: allowed keys are {', '.join(names)}")
     out = {}
@@ -584,7 +595,44 @@ def _parse_light(raw) -> LightConfig:
         if not _is_int(v) or not lo <= v <= hi:
             raise ConfigError(f"light.{name}: expected an integer from {lo} to {hi}")
         out[name] = v
-    return LightConfig(**out)
+    route = raw.get("route_gates", False)
+    if not isinstance(route, bool):
+        raise ConfigError("light.route_gates: expected true or false")
+    never = raw.get("route_never", [])
+    if not isinstance(never, list) or not all(
+        isinstance(x, str) and x.count(":") >= 1 and all(p.strip() for p in x.split(":", 1)) for x in never
+    ):
+        raise ConfigError('light.route_never: expected a list of "project:label" strings')
+    if route and (out["route_max_mb"] > out["memory_max_mb"] or out["route_max_s"] > out["max_runtime_s"]):
+        raise ConfigError("light: route_max_mb and route_max_s cannot exceed memory_max_mb and max_runtime_s")
+    return LightConfig(route_gates=route, route_never=tuple(never), **out)
+
+
+# [jobs]: the private TMPDIR of every `loadctl run` job (ILM-63, docs/protocol.md "Job TMPDIR").
+@dataclass(frozen=True)
+class JobsConfig:
+    tmpdir: bool = True  # each job gets its own TMPDIR, removed at its end
+    tmpdir_base: str = ""  # "" = <system temp dir>/loadgov-jobs
+    tmpdir_off: tuple[str, ...] = ()  # projects with [projects.<name>] job_tmpdir = false
+
+
+def _parse_jobs(raw, projects) -> JobsConfig:
+    if not isinstance(raw, dict) or set(raw) - {"tmpdir", "tmpdir_base"}:
+        raise ConfigError("jobs: allowed keys are tmpdir, tmpdir_base")
+    on = raw.get("tmpdir", True)
+    if not isinstance(on, bool):
+        raise ConfigError("jobs.tmpdir: expected true or false")
+    base = raw.get("tmpdir_base", "")
+    if base != "" and (why := jobtmp.check_base(base)):
+        raise ConfigError(f"jobs.tmpdir_base: {why}")
+    off = []
+    for name, body in (projects or {}).items():
+        if isinstance(body, dict) and "job_tmpdir" in body:
+            if not isinstance(body["job_tmpdir"], bool):
+                raise ConfigError(f"projects.{name}.job_tmpdir: expected true or false")
+            if not body["job_tmpdir"]:
+                off.append(name)
+    return JobsConfig(on, base, tuple(sorted(off)))
 
 
 # [compile]: memory admission of the compile slot (docs/protocol.md "Compile memory admission").
@@ -597,16 +645,50 @@ class CompileConfig:
     history: int = 20  # last N finished peaks per (project, crate) the percentile is taken over (1..50)
     percentile: int = 90  # of those peaks; 100 = the maximum
     max_memory_wait_s: int = 900  # a compile held back for memory this long is admitted anyway
+    # the compile slot's width: `day_width` inside `day_window` (local time of `timezone`), 1 otherwise and
+    # in a quiet night (docs/protocol.md "Compile slot width")
+    day_width: int = 1
+    day_window: str = "07:00-23:00"
+    timezone: str = "UTC"
 
 
-def _parse_compile(raw) -> CompileConfig:
-    d = CompileConfig()
-    names = [f.name for f in fields(CompileConfig)]
+COMPILE_MAX_WIDTH = 4  # the compile slot's day width is 1 to this
+
+
+def check_window(window, tz, where: str) -> None:
+    """A `HH:MM-HH:MM` window (may cross midnight, start and end differ) and an IANA time zone name."""
+    m = _WINDOW_RE.match(window) if isinstance(window, str) else None
+    if not m or m.group(1, 2) == m.group(3, 4):
+        raise ConfigError(
+            f"{where}.window: expected HH:MM-HH:MM with different start and end, e.g. 07:00-23:00"
+        )
+    if not isinstance(tz, str) or not tz:
+        raise ConfigError(f"{where}.timezone: expected an IANA time zone name")
+    try:
+        ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        raise ConfigError(f"{where}.timezone: unknown time zone {tz!r}") from None
+
+
+# [heavy]: the heavy slot's day width and memory admission (ILM-58, docs/protocol.md "Heavy slot width").
+@dataclass(frozen=True)
+class HeavyConfig(CompileConfig):
+    """The keys of `[compile]` for the heavy slot. `memory_admission` holds back the first heavy job too; a
+    second one beside a running heavy job always passes the memory admission (host and slice), flag or not.
+    `default_peak_mb`: what a gate needs at three build jobs (`GATE_JOBS_BYTES_MB` in cli/run.py)."""
+
+    default_peak_mb: int = 8192
+
+
+def _parse_compile(raw, section: str = "compile", cls: type = CompileConfig):
+    """`[compile]`, or `[heavy]` (the same keys, `cls` HeavyConfig): the slot's admission and day width."""
+    d = cls()
+    names = [f.name for f in fields(cls)]
     if not isinstance(raw, dict) or set(raw) - set(names):
-        raise ConfigError(f"compile: allowed keys are {', '.join(names)}")
+        raise ConfigError(f"{section}: allowed keys are {', '.join(names)}")
     adm = raw.get("memory_admission", d.memory_admission)
     if not isinstance(adm, bool):
-        raise ConfigError("compile.memory_admission: expected a boolean")
+        raise ConfigError(f"{section}.memory_admission: expected a boolean")
     out = {}
     for name, lo, hi in (
         ("default_peak_mb", 64, 262144),
@@ -616,9 +698,44 @@ def _parse_compile(raw) -> CompileConfig:
     ):
         v = raw.get(name, getattr(d, name))
         if not _is_int(v) or not lo <= v <= hi:
-            raise ConfigError(f"compile.{name}: expected an integer from {lo} to {hi}")
+            raise ConfigError(f"{section}.{name}: expected an integer from {lo} to {hi}")
         out[name] = v
-    return CompileConfig(adm, **out)
+    w = raw.get("day_width", d.day_width)
+    if not _is_int(w) or not 1 <= w <= COMPILE_MAX_WIDTH:
+        raise ConfigError(f"{section}.day_width: expected an integer from 1 to {COMPILE_MAX_WIDTH}")
+    window, tz = raw.get("day_window", d.day_window), raw.get("timezone", d.timezone)
+    try:
+        check_window(window, tz, section)
+    except ConfigError as e:
+        raise ConfigError(str(e).replace(f"{section}.window", f"{section}.day_window")) from None
+    return cls(adm, **out, day_width=w, day_window=window, timezone=tz)
+
+
+# [backoff]: the system cap on the heavy and compile width under pressure (ILM-58, docs/protocol.md "Slot
+# back-off"). Memory pressure uses the memory guard's own levels and sample; these are the other triggers.
+@dataclass(frozen=True)
+class BackoffConfig:
+    swap_growth_mb: int = 512  # swap grew more than this within swap_window_s
+    swap_window_s: int = 300
+    cpu_psi_pct: float = 40.0  # CPU PSI some avg60 (busy-gated, `cpu.psi_effective`) above this
+    calm_samples: int = 60  # samples (5 s ticks) without a trigger before the day width comes back
+
+
+def _parse_backoff(raw) -> BackoffConfig:
+    names = [f.name for f in fields(BackoffConfig)]
+    if not isinstance(raw, dict) or set(raw) - set(names):
+        raise ConfigError(f"backoff: allowed keys are {', '.join(names)}")
+    d, out = BackoffConfig(), {}
+    ranges = (("swap_growth_mb", 64, 65536), ("swap_window_s", 30, 3600), ("calm_samples", 1, 720))
+    for name, lo, hi in ranges:
+        v = raw.get(name, getattr(d, name))
+        if not _is_int(v) or not lo <= v <= hi:
+            raise ConfigError(f"backoff.{name}: expected an integer from {lo} to {hi}")
+        out[name] = v
+    p = raw.get("cpu_psi_pct", d.cpu_psi_pct)
+    if isinstance(p, bool) or not isinstance(p, int | float) or not 1 <= p <= 100:
+        raise ConfigError("backoff.cpu_psi_pct: expected a number from 1 to 100")
+    return BackoffConfig(**out, cpu_psi_pct=float(p))
 
 
 # [image]: the image train (beta and release container builds run in a night window; docs/protocol.md).
@@ -635,6 +752,9 @@ class ImageConfig:
     max_runtime_min: int = 90  # past this a running image job raises `image_overrun:<project>` (no kill)
     max_per_night: int = 6  # image jobs started per window
     env_allow: tuple[str, ...] = IMAGE_ENV_ALLOW  # variables a submitted job keeps
+    # ILM-60: image jobs queue in a lane of their own and may run beside a heavy job (memory admission,
+    # back-off); false = they queue in the heavy queue and never run beside another heavy job, as before
+    separate_slot: bool = False
 
 
 def _parse_image(raw) -> ImageConfig:
@@ -665,7 +785,93 @@ def _parse_image(raw) -> ImageConfig:
         or not all(isinstance(x, str) and _ENV_NAME_RE.match(x) for x in env)
     ):
         raise ConfigError("image.env_allow: expected a list of up to 64 environment variable names")
-    return ImageConfig(window, tz, env_allow=tuple(dict.fromkeys(env)), **out)
+    sep = raw.get("separate_slot", d.separate_slot)
+    if not isinstance(sep, bool):
+        raise ConfigError("image.separate_slot: expected a boolean")
+    return ImageConfig(window, tz, env_allow=tuple(dict.fromkeys(env)), separate_slot=sep, **out)
+
+
+# [quiet]: quiet nights (ILM-52): a window in which all build work, docker builds included, shares max_cores.
+QUIET_MIN_CORES = 0.5
+
+
+@dataclass(frozen=True)
+class QuietConfig:
+    enabled: bool = False
+    window: str = "23:00-07:00"  # local HH:MM-HH:MM in `timezone`; may cross midnight
+    timezone: str = "UTC"  # IANA name
+    max_cores: float = 2.0  # the total for build-work.slice and the BuildKit builder containers
+    docker: bool = True  # also cap the BuildKit builder containers (buildx_buildkit_*) inside the total
+
+
+def check_quiet_cores(v, cpu_count: int) -> float:
+    """`max_cores` of `[quiet]`: a number from 0.5 to the CPU count; ValueError otherwise."""
+    if isinstance(v, bool) or not isinstance(v, int | float) or not QUIET_MIN_CORES <= v <= cpu_count:
+        raise ValueError(
+            f"max_cores: expected a number from {QUIET_MIN_CORES:g} to {cpu_count} (the CPU count)"
+        )
+    return float(v)
+
+
+def _parse_quiet(raw, cpu_count: int | None = None) -> QuietConfig:
+    d = QuietConfig()
+    names = [f.name for f in fields(QuietConfig)]
+    if not isinstance(raw, dict) or set(raw) - set(names):
+        raise ConfigError(f"quiet: allowed keys are {', '.join(names)}")
+    for name in ("enabled", "docker"):
+        if not isinstance(raw.get(name, False), bool):
+            raise ConfigError(f"quiet.{name}: expected a boolean")
+    window, tz = raw.get("window", d.window), raw.get("timezone", d.timezone)
+    m = _WINDOW_RE.match(window) if isinstance(window, str) else None
+    if not m or m.group(1, 2) == m.group(3, 4):
+        raise ConfigError("quiet.window: expected HH:MM-HH:MM with different start and end, e.g. 23:00-07:00")
+    if not isinstance(tz, str) or not tz:
+        raise ConfigError("quiet.timezone: expected an IANA time zone name")
+    try:
+        ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        raise ConfigError(f"quiet.timezone: unknown time zone {tz!r}") from None
+    try:
+        cores = check_quiet_cores(raw.get("max_cores", d.max_cores), cpu_count or os.cpu_count() or 1)
+    except ValueError as e:
+        raise ConfigError(f"quiet.{e}") from None
+    return QuietConfig(raw.get("enabled", d.enabled), window, tz, cores, raw.get("docker", d.docker))
+
+
+# [day]: daytime limits (ILM-56): inside the window the default profile's max_cores and target_cpu_pct are
+# replaced by these values in the owner baseline (docs/protocol.md "Daytime limits").
+@dataclass(frozen=True)
+class DayConfig:
+    enabled: bool = False
+    window: str = "07:00-23:00"  # local HH:MM-HH:MM in `timezone`; may cross midnight
+    timezone: str = "UTC"  # IANA name
+    max_cores: float = 3.5  # the default profile's built-in value: enabling alone changes nothing
+    target_cpu_pct: float = 65.0
+
+
+def check_day_cpu_pct(v) -> float:
+    """`target_cpu_pct` of `[day]`: the profiles' range (RANGES); ValueError otherwise."""
+    return float(check_param("target_cpu_pct", v))
+
+
+def _parse_day(raw, cpu_count: int | None = None) -> DayConfig:
+    d = DayConfig()
+    names = [f.name for f in fields(DayConfig)]
+    if not isinstance(raw, dict) or set(raw) - set(names):
+        raise ConfigError(f"day: allowed keys are {', '.join(names)}")
+    if not isinstance(raw.get("enabled", False), bool):
+        raise ConfigError("day.enabled: expected a boolean")
+    window, tz = raw.get("window", d.window), raw.get("timezone", d.timezone)
+    check_window(window, tz, "day")
+    cores, pct = d.max_cores, d.target_cpu_pct
+    try:  # the CPU count is checked only for a given value (the default must load on any host)
+        if "max_cores" in raw:
+            cores = check_quiet_cores(raw["max_cores"], cpu_count or os.cpu_count() or 1)
+        if "target_cpu_pct" in raw:
+            pct = check_day_cpu_pct(raw["target_cpu_pct"])
+    except ValueError as e:
+        raise ConfigError(f"day.{e}") from None
+    return DayConfig(raw.get("enabled", d.enabled), window, tz, cores, pct)
 
 
 @dataclass(frozen=True)
@@ -804,11 +1010,16 @@ class Config:
     audit: AuditConfig = field(default_factory=AuditConfig)
     light: LightConfig = field(default_factory=LightConfig)
     image: ImageConfig = field(default_factory=ImageConfig)
+    quiet: QuietConfig = field(default_factory=QuietConfig)
     compile: CompileConfig = field(default_factory=CompileConfig)
+    heavy: HeavyConfig = field(default_factory=HeavyConfig)
+    backoff: BackoffConfig = field(default_factory=BackoffConfig)
+    day: DayConfig = field(default_factory=DayConfig)
     levels: LevelsConfig = field(default_factory=LevelsConfig)
     host: HostConfig = field(default_factory=HostConfig)
     fleet: tuple[FleetHost, ...] = ()  # other hosts to collect; empty = a fleet of one (this host)
     ui: UiConfig = field(default_factory=UiConfig)
+    jobs: JobsConfig = field(default_factory=JobsConfig)
 
 
 def eval_nproc(value, nproc: int) -> float:
@@ -1182,10 +1393,15 @@ def parse_config(text: str) -> Config:
             "audit",
             "light",
             "image",
+            "quiet",
             "compile",
+            "heavy",
+            "backoff",
+            "day",
             "levels",
             "host",
             "fleet",
+            "jobs",
         ):
             raise ConfigError(f"unknown key {key!r}")
     profiles = dict(BUILTIN_PROFILES)
@@ -1224,11 +1440,16 @@ def parse_config(text: str) -> Config:
         _parse_audit(raw.get("audit", {})),
         light=_parse_light(raw.get("light", {})),
         image=_parse_image(raw.get("image", {})),
+        quiet=_parse_quiet(raw.get("quiet", {})),
         compile=_parse_compile(raw.get("compile", {})),
+        heavy=_parse_compile(raw.get("heavy", {}), "heavy", HeavyConfig),
+        backoff=_parse_backoff(raw.get("backoff", {})),
+        day=_parse_day(raw.get("day", {})),
         levels=_parse_levels(raw.get("levels", {})),
         host=_parse_host(raw.get("host", {})),
         fleet=_parse_fleet(raw.get("fleet", [])),
         ui=_parse_ui(raw.get("ui", {})),
+        jobs=_parse_jobs(raw.get("jobs", {}), raw.get("projects", {})),
     )  # fmt: skip
 
 

@@ -74,11 +74,34 @@ NOT_BUILT = (
     '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>loadgov UI not built</title>'
     "</head><body><h1>The loadgov UI is not built</h1><p>The daemon serves the web UI from its build "
     "directory, and no build is there. Build it and install it (ui/README.md, docs/deployment.md), then "
-    "reload this page.</p></body></html>"
+    "reload this page. The UI sources are not part of every distribution: without ui/ the UI stays "
+    "unavailable.</p></body></html>"
 )
 
 
 UI_REASONS = {**REASONS, 304: "Not Modified", 422: "Unprocessable Entity"}
+
+
+# What `/api/queue` forwards beyond the slots (ILM-40): allow-lists, so no new status field leaks by accident.
+SLOT_POLICY_FIELDS = ("width", "quiet")
+DAY_FIELDS = ("width", "window", "timezone", "source", "active")
+BACKOFF_FIELDS = ("active", "reason", "since")
+QUIET_FIELDS = ("enabled", "active", "window", "timezone", "max_cores", "next_change")
+DAY_WINDOW_FIELDS = ("enabled", "active", "applies", "window", "timezone", "next_change")
+JOB_FIELDS = ("kind", "project", "label", "slot", "since", "key", "url", "expected_s", "eta", "overdue")
+
+
+def _scalars(src: dict, fields: tuple) -> dict:
+    """The allowed keys with a scalar value: an allowed key that becomes an object is not forwarded."""
+    return {k: src[k] for k in fields if k in src and isinstance(src[k], (str, int, float, bool, type(None)))}
+
+
+def _pick(src: dict, fields: tuple, **nested: tuple) -> dict:
+    out = _scalars(src, fields)
+    for name, sub in nested.items():
+        if isinstance(src.get(name), dict):
+            out[name] = _scalars(src[name], sub)
+    return out
 
 
 class UiServer:
@@ -362,7 +385,20 @@ class UiServer:
             raise Reply(503, reply.get("error", "not_ready"), reply.get("message", "daemon not ready"))
         s = reply["status"]
         image = {k: v for k, v in (s.get("image") or {}).items() if k != "env_allow"}
-        return {
+        out = {
             "ok": True, "at": s.get("at"), "host": s.get("host"), "level": s.get("level"),
             "slots": s.get("slots"), "light": s.get("light"), "image": image,
         }  # fmt: skip
+        # Display-only extras (ILM-40), each cut to an allow-list; absent in the status means absent here.
+        for slot in ("heavy", "compile"):
+            if isinstance(s.get(slot), dict):
+                out[slot] = _pick(s[slot], SLOT_POLICY_FIELDS, day=DAY_FIELDS, backoff=BACKOFF_FIELDS)
+        for name, fields in (("quiet", QUIET_FIELDS), ("day", DAY_WINDOW_FIELDS)):
+            if isinstance(s.get(name), dict):
+                out[name] = _pick(s[name], fields)
+        if isinstance(s.get("jobs"), list):
+            # Running light jobs only (holders are in `slots`); never unit, cgroup, pid, cmdline or env.
+            out["jobs"] = [
+                _pick(j, JOB_FIELDS) for j in s["jobs"] if isinstance(j, dict) and j.get("kind") == "light"
+            ]
+        return out

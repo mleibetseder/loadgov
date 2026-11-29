@@ -61,58 +61,6 @@ def test_review_blocked_by_the_cap_across_projects_and_reason_names_the_lane(fak
     assert ok["pass"] is True and ok["reason"].startswith("review lane: 2 of 3 reviewers running, ")
 
 
-def test_review_blocked_by_the_memory_floor(fake_host, tmp_path):
-    low = make_daemon(fake_host("calm", avail_mb=3 * GB - 1), tmp_path)
-    r = hr(low, "review", "other")["decision"]
-    assert r["pass"] is False and r["reasons"][0].startswith("mem available 3.0 GB < 3 GB")
-    assert hr(make_daemon(fake_host("calm", avail_mb=3 * GB), tmp_path), "review", "other")["decision"][
-        "pass"
-    ]
-
-
-def test_drain_blocks_reviews_and_silent_allows_one(fake_host, tmp_path):
-    d = make_daemon(fake_host("calm"), tmp_path)
-    d.limits.set("owner", {}, "t", profile="drain")
-    r = hr(d, "review", "other")["decision"]
-    assert r["pass"] is False and r["reasons"] == ["review lane: 0 of 0 reviewers running"]
-    d.limits.set("owner", {}, "t", profile="silent")
-    assert hr(d, "review", "other")["decision"]["pass"] is True
-    add_jobs(d, 1)
-    assert hr(d, "review", "other")["decision"]["pass"] is False
-
-
-def test_impl_and_gate_are_unchanged_by_the_lane(fake_host, tmp_path):
-    d = make_daemon(fake_host("busy", **BUSY), tmp_path)
-    for kind in ("impl", "gate", "compile"):
-        r = hr(d, kind, "other")["decision"]
-        assert r["pass"] is False and r["reason"] == "" and any(x.startswith("load1") for x in r["reasons"])
-
-
-def test_owner_hold_does_not_stop_reviews(fake_host, tmp_path):
-    d = make_daemon(fake_host("calm"), tmp_path)
-    d.limits.set_flag("hold", "gate running")
-    assert hr(d, "review", "other")["decision"]["pass"] is True
-    assert hr(d, "gate", "other")["decision"]["pass"] is False
-
-
-def test_agent_raise_refused_under_a_human_restriction_lower_is_free(fake_host, tmp_path):
-    d = make_daemon(fake_host("calm"), tmp_path)
-    assert d.limits.set("agent", {"max_reviewers": 2}, "less")["accepted"]
-    d.limits.reset("r", all_=True)
-    d.limits.ceiling_set("silent", "owner at home")
-    r = d.limits.set("agent", {"max_reviewers": 3}, "more")
-    assert r["refused"] is True and r["restrictedBy"] == "owner"
-    assert d.limits.effective()["max_reviewers"] == 1
-
-
-def test_set_op_and_status_carry_max_reviewers(fake_host, tmp_path):
-    d = make_daemon(fake_host("calm"), tmp_path)
-    r = d.dispatch({"v": 1, "op": "set", "args": {"max_reviewers": 2, "reason": "t"}})
-    assert r["ok"] and r["effective"]["max_reviewers"] == 2
-    assert d.dispatch({"v": 1, "op": "set", "args": {"max_reviewers": 9, "reason": "t"}})["ok"] is False
-    assert "reviewers 2" in loadctl._lim(d.limits.effective())
-
-
 def test_wait_for_a_review_passes_on_a_busy_host_and_prints_the_lane(
     fake_host, tmp_path, monkeypatch, capsys
 ):

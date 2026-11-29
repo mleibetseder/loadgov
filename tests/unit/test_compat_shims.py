@@ -78,7 +78,7 @@ def test_rustc_slot_heavy_crate_goes_through_loadctl_run(env):
     r = sh(e, "rustc-slot.sh", "/bin/echo", "--crate-name", "proj_a_backend", "-O", extra={"FAKE_RC": "7"})
     assert r.returncode == 7
     assert calls(log) == [
-        "run --kind compile --project proj-a --label proj_a_backend --headroom none -- /bin/echo --crate-name proj_a_backend -O"
+        "run --kind compile --no-tmpdir --project proj-a --label proj_a_backend --headroom none -- /bin/echo --crate-name proj_a_backend -O"
     ]
 
 
@@ -128,7 +128,7 @@ def test_guarded_runs_compile_with_floor_and_keeps_137(env, tmp_path):
     r = sh(e, "guarded", "./gradlew", "build", cwd=proj, extra={"FAKE_RC": "137"})
     assert r.returncode == 137
     assert calls(log) == [
-        "run --kind compile --project my proj --label guarded --headroom level --floor-mb 2560 --on-floor kill -- ./gradlew build"
+        "run --kind compile --no-tmpdir --project my proj --label guarded --headroom level --floor-mb 2560 --on-floor kill -- ./gradlew build"
     ]
 
 

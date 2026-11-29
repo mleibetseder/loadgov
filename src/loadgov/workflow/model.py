@@ -21,6 +21,7 @@ MAX_INSTANCES = 256  # job instances one matrix may expand to
 MAX_WORKFLOW_INSTANCES = 1024  # job instances in one workflow
 MATRIX_RAW_MAX = 4096  # product of the matrix key lists, checked before anything is expanded
 MATRIX_ENTRIES_MAX = 256  # include plus exclude entries
+MATRIX_RAW_TOTAL_MAX = 16384  # raw combinations summed over all jobs, checked as each matrix is read
 LOCAL_EVENTS = ("push", "pull_request", "workflow_dispatch")
 SHELLS = ("bash", "sh", "python")
 LANES = ("light", "gate", "compile", "image")
@@ -199,6 +200,7 @@ class _Loader:
         except YamlError as e:
             raise WorkflowError(path, e.line, e.col, "", e.message) from None
         self.notes: list[str] = []
+        self.raw_total = 0  # raw matrix combinations of the jobs read so far
 
     def fail(self, at: tuple, msg: str, shown: str | None = None) -> WorkflowError:
         line, col = self.loc.where(*at)
@@ -457,6 +459,13 @@ class _Loader:
             )
         if entries > MATRIX_ENTRIES_MAX:
             raise self.fail(mat, f"include and exclude have {entries} entries (at most {MATRIX_ENTRIES_MAX})")
+        self.raw_total += size + len(m.get("include", []))
+        if self.raw_total > MATRIX_RAW_TOTAL_MAX:
+            raise self.fail(
+                mat,
+                f"the matrices of this workflow have {self.raw_total} combinations before include/exclude "
+                f"in total (at most {MATRIX_RAW_TOTAL_MAX} across all jobs); split the workflow",
+            )
         return m, mp
 
     def matrix_value(self, v, at: tuple) -> None:

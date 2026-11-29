@@ -39,9 +39,9 @@ Bound: a tick makes at most one systemctl call for build-work.slice (a start, a 
 rollback) and at most PROJECT_CALLS_PER_TICK for project slices, each with the runner's 10 s timeout.
 
 Read-only, whatever `enabled` says: the `shmem` / `file` share of memory.stat per slice (status), the
-leaked-memory alert (`backstop_leak`: more than `leak_alert_mb` of shmem in a slice whose subtree has
-had no process for `leak_alert_min` minutes; tmpfs pages stay charged after a SIGKILL skipped a job's
-cleanup) and the tmpfs leftover scan (leftovers.py). Nothing is ever deleted.
+leaked-memory alert (`backstop_leak`: more than `leak_alert_mb` of shmem plus swap in a slice whose
+subtree has had no process for `leak_alert_min` minutes; tmpfs pages stay charged after a SIGKILL skipped
+a job's cleanup) and the tmpfs leftover scan (leftovers.py). Nothing is ever deleted.
 
 Detection: every tick the `oom_kill` / `oom_group_kill` counters of `memory.events` of the slice (they
 include all descendant scopes) are compared with the last reading; an increase emits one `BACKSTOP` alert
@@ -59,8 +59,15 @@ from collections.abc import Callable
 
 from loadgov.cli.run import slice_cgroup, slice_name
 from loadgov.config import BackstopConfig
-from loadgov.daemon import slot_ops
-from loadgov.daemon.leftovers import JOB_END_DIRS, JOB_END_ENTRIES, LeftoverScan, describe, tmpfs_mounts
+from loadgov.daemon import leftovers, slot_ops
+from loadgov.daemon.leftovers import (
+    JOB_END_DIRS,
+    JOB_END_ENTRIES,
+    LeftoverScan,
+    describe,
+    describe_groups,
+    tmpfs_mounts,
+)
 from loadgov.daemon.state import atomic_write_text
 from loadgov.engines.governor import PRIMARY
 from loadgov.engines.limits import iso
@@ -69,6 +76,8 @@ from loadgov.host.procfs import HostFS
 
 log = logging.getLogger("loadgovd")
 MIB = 1024 * 1024
+SWAP_SCAN_SLACK_S = 30  # the swap alert waits for its own leftover scan up to MAX_SCAN_S plus this
+SWAP_WARN_PCT = 80  # swap use of build-work.slice (share of its swap.max) that is warned about
 LIMIT_FILES = ("memory.max", "memory.swap.max")
 HOST_CGROUP_ROOT = "/sys/fs/cgroup"
 RETRY_S = 60.0  # a failed `systemctl start` of an inactive slice, or a failed rollback: again after this
@@ -174,6 +183,10 @@ class BackstopRuntime:
         self._leak_since: dict[str, float] = {}  # slice path -> first tick of the leak condition
         self._leak_said: set[str] = set()
         self.leak_alerts = 0
+        self._swap_since: float | None = None  # first tick of build-work swap above SWAP_WARN_PCT
+        self._swap_said = False
+        self._swap_floor = 0  # scan.runs at the start of the swap episode
+        self.swap_alerts = 0
         self._tree: list[tuple[str, bool]] = []  # (cgroup path, has processes) at and below the slice
         self.scan = LeftoverScan(fs, clock, cfg.leftover_report_mb, mount_root)
         self.scan.running = lambda: [
@@ -208,6 +221,7 @@ class BackstopRuntime:
         elif os.path.exists(self.marker):
             self._rollback()
         self._check_leaks()
+        self._check_swap()
         if self.scan.step():
             self._resolve_waiting()
 
@@ -229,12 +243,14 @@ class BackstopRuntime:
         done = self.scan.step(JOB_END_DIRS, JOB_END_ENTRIES)  # small: the job end must not wait long
         if done and self.scan.result_started_at is not None and self.scan.result_started_at >= end:
             event["leftovers"] = self._public(self.scan.of(j.unit))
+            event["leftovers_partial"] = self.scan.cut
             self._resolve_waiting()
             return
         self._waiting.append((j.unit, j.project, key, end))
 
     def status(self) -> dict:
         shmem, file = self._shares(self.slice)
+        swap_used, swap_max = self._swap_use()
         return {
             "enabled": self.cfg.enabled,
             "applied": self.applied,
@@ -251,6 +267,13 @@ class BackstopRuntime:
             "file_mb": file,
             "leak_alert_mb": self.cfg.leak_alert_mb,
             "leak_alerts": self.leak_alerts,
+            "swap_used_mb": swap_used,
+            "swap_max_mb": swap_max,
+            "swap_top": self._swap_top(),
+            "swap_alerts": self.swap_alerts,
+            "swap_leftovers": self._swap_leftovers(),
+            "swap_leftovers_scan": self._swap_scan(),
+            "leftovers_partial": self.scan.cut,
             "projects": self._project_status(),
             "leftovers": self._public(self.scan.leftovers),
         }
@@ -484,6 +507,45 @@ class BackstopRuntime:
             return None, None
         return st.get("shmem", 0) // MIB, st.get("file", 0) // MIB
 
+    def _swap_mb(self, path: str) -> int | None:
+        """memory.swap.current of a slice and its subtree in MB; None when unreadable."""
+        v = cgroup.read_int(self.fs, path, "memory.swap.current")
+        return None if v is None else v // MIB
+
+    def _swap_use(self) -> tuple[int | None, int | None]:
+        """(swap used MB, swap.max MB) of build-work.slice; the max is None when unlimited or unreadable."""
+        used = self._swap_mb(self.slice)
+        mx = cgroup.read_int(self.fs, self.slice, "memory.swap.max")  # None for `max`
+        return used, None if mx is None else mx // MIB
+
+    def _swap_top(self, n: int = 3) -> list[dict]:
+        """The project slices holding the most swap of their own (their subtree less the child slices
+        below them), biggest first: `[{unit, swap_mb}]`."""
+        paths = self._slices()
+        sub = {p: self._swap_mb(p) or 0 for p in paths}
+        own = {p: v - sum(sub[c] for c in paths if c.rsplit("/", 1)[0] == p) for p, v in sub.items()}
+        top = sorted(((v, p) for p, v in own.items() if v > 0), reverse=True)[:n]
+        return [{"unit": p.rsplit("/", 1)[-1], "swap_mb": v} for v, p in top]
+
+    def _swap_leftovers(self) -> list[dict]:
+        """While a swap episode is active (above SWAP_WARN_PCT): the biggest tmpfs name-pattern groups of the
+        episode's own leftover scan (at most 5; [] until it has finished, never an older result), else [].
+        Names files only; no project is guessed."""
+        return [dict(g) for g in self.scan.groups] if self._episode_scan_done() else []
+
+    def _episode_scan_done(self) -> bool:
+        """A leftover scan that started during the swap episode has finished."""
+        return self._swap_since is not None and self.scan.result_run > self._swap_floor
+
+    def _swap_scan(self) -> str | None:
+        """Where `swap_leftovers` comes from: None outside an episode, `running` until the episode's scan
+        has finished, then its finish time."""
+        if self._swap_since is None:
+            return None
+        if self._episode_scan_done() and self.scan.finished_at is not None:
+            return iso(self.scan.finished_at)
+        return "running"
+
     def _file(self, path: str, name: str) -> str | None:
         text = self.fs.cgroup(path, name)
         return None if text is None else text.strip()
@@ -509,6 +571,32 @@ class BackstopRuntime:
         for unit in sorted(self._held_scope | set(self._marked)):
             if unit not in out and self._under(unit):
                 out[unit] = self.cfg.project_memory_max_mb
+        return out
+
+    def slice_caps(self, project: str) -> list[dict]:
+        """The caps a compile of `project` runs under (ILM-55 slice-headroom admission): its own slice
+        (`slice_name`, the configured or default cap; a slice not seen yet gets the default when it starts)
+        and every dash-prefix parent below build-work.slice that has a cap of its own, each with its
+        effective cap (a cap held above the target while usage is above it) and its `memory.current`
+        (0 while inactive). [] while `enabled` is off (no cap is in force) or no cap applies."""
+        if not self.cfg.enabled:
+            return []
+        unit = slice_name(project)
+        if not self._under(unit):
+            return []
+        targets = self._targets()
+        top = self.slice.strip("/").count("/") + 1
+        parts = slice_cgroup(unit).split("/")
+        out = []
+        for i in range(top, len(parts)):
+            u = parts[i]
+            cap = targets.get(u, self.cfg.project_memory_max_mb if u == unit else 0)
+            if cap <= 0:
+                continue
+            path = "/".join(parts[: i + 1])
+            held = self._proj.get(u, {}).get("capped")
+            usage = cgroup.read_int(self.fs, path, "memory.current")
+            out.append({"unit": u, "cap_mb": held or cap, "usage_mb": -(-(usage or 0) // MIB)})
         return out
 
     def _apply_projects(self) -> None:
@@ -632,7 +720,7 @@ class BackstopRuntime:
                 "unit": unit, "cap_mb": cap, "high_mb": cap * self.cfg.project_memory_high_pct // 100,
                 "capped_mb": st.get("capped") if cap else None,
                 "usage_mb": None if usage is None else usage // MIB, "shmem_mb": shmem, "file_mb": file,
-                "applied": bool(cap and st.get("applied")),
+                "swap_mb": self._swap_mb(path), "applied": bool(cap and st.get("applied")),
             }  # fmt: skip
         return out
 
@@ -662,9 +750,10 @@ class BackstopRuntime:
     # ---- leaked memory and leftovers (read-only) -------------------------------------------------
 
     def _check_leaks(self) -> None:
-        """shmem above leak_alert_mb with no process in the subtree for leak_alert_min minutes: one
-        `backstop_leak` alert per episode, for the deepest such slice. Only shmem counts: page cache (`file`)
-        left after a build is reclaimable, leaked tmpfs pages are not. Reads only; never deletes."""
+        """shmem plus swap above leak_alert_mb with no process in the subtree for leak_alert_min minutes: one
+        `backstop_leak` alert per episode, for the deepest such slice. Only shmem counts as resident memory
+        (page cache (`file`) left after a build is reclaimable, leaked tmpfs pages are not); with no process
+        left, the slice's swap is tmpfs pages swapped out and counts too. Reads only; never deletes."""
         now, top = self.clock(), self.slice.strip("/")
         busy = [p for p, has in self._tree if has]
         cands = {}
@@ -672,8 +761,9 @@ class BackstopRuntime:
             if any(b == path or b.startswith(path + "/") for b in busy):
                 continue
             shmem, file = self._shares(path)
-            if (shmem or 0) > self.cfg.leak_alert_mb:
-                cands[path] = (shmem, file or 0)
+            swap = self._swap_mb(path) or 0  # no process: what is swapped is leftover tmpfs pages
+            if (shmem or 0) + swap > self.cfg.leak_alert_mb:
+                cands[path] = (shmem or 0, file or 0, swap)
         for path in set(self._leak_since) - set(cands):
             del self._leak_since[path]
             self._leak_said.discard(path)
@@ -681,7 +771,7 @@ class BackstopRuntime:
             if path not in self._leak_since:
                 self._leak_since[path] = now
                 self.scan.trigger()  # by the time the alert is due, the scan has named the leftovers
-        for path, (shmem, file) in sorted(cands.items()):
+        for path, (shmem, file, swap) in sorted(cands.items()):
             if path in self._leak_said or now - self._leak_since[path] < self.cfg.leak_alert_min * 60:
                 continue
             if any(c.startswith(path + "/") for c in cands):
@@ -689,19 +779,61 @@ class BackstopRuntime:
             self._leak_said.add(path)
             self.leak_alerts += 1
             unit = path.rsplit("/", 1)[-1]
-            msg = (f"{unit} holds {shmem} MB of shmem (tmpfs; file cache {file} MB) with no process for "
+            msg = (f"{unit} holds {shmem + swap} MB of shmem ({shmem} MB resident, {swap} MB swapped out; "
+                   f"tmpfs; file cache {file} MB) with no process for "
                    f"{int(now - self._leak_since[path]) // 60} min: tmpfs files of an ended job stay charged "
                    "to its cgroup; nothing was deleted")  # fmt: skip
             if tmpfs := self._tmpfs_usage():
                 msg += f"; tmpfs {tmpfs}"
             if found := describe(self.scan.leftovers):
                 msg += f"; leftovers {found}"
+            if self.scan.cut:
+                msg += " (the scan was cut at its cap: this list is partial)"
             self.scan.trigger()
             log.warning("backstop: %s", msg)
             self.audit({"ts": iso(now), "op": "backstop", "principal": "system", "source": "backstop",
                         "result": "leak", "reason": msg, "cgroup": path,
                         "leftovers": self._public(self.scan.leftovers)})  # fmt: skip
             self.emit("backstop_leak", {"key": f"backstop_leak:{unit}", "message": msg, "scope": unit})
+
+    def _check_swap(self) -> None:
+        """build-work.slice swap above SWAP_WARN_PCT of its swap.max for leak_alert_min minutes: one
+        `backstop_swap` warning per episode naming the slices that hold it. Reads only."""
+        used, mx = self._swap_use()
+        if not mx or used is None or used * 100 <= mx * SWAP_WARN_PCT:
+            self._swap_since, self._swap_said = None, False
+            return
+        now = self.clock()
+        if self._swap_since is None:
+            self._swap_since = now
+            self._swap_floor = self.scan.runs  # a result of a later run belongs to this episode
+            self.scan.trigger()  # by the time the alert is due, the scan has grouped the tmpfs leftovers
+        waited = now - self._swap_since
+        if self._swap_said or waited < self.cfg.leak_alert_min * 60:
+            return
+        if self.scan.enabled and not self._episode_scan_done():
+            # name the episode's own scan: wait for it, up to its own time cap (and a little more). The
+            # wait is a return from this tick, never a block; the scan advances in the same tick.
+            if not self.scan.active:
+                self.scan.trigger()
+            if waited < self.cfg.leak_alert_min * 60 + leftovers.MAX_SCAN_S + SWAP_SCAN_SLACK_S:
+                return
+        self._swap_said = True
+        self.swap_alerts += 1
+        top = ", ".join(f"{t['unit']} {t['swap_mb']} MB" for t in self._swap_top()) or "no project slice"
+        msg = (
+            f"build-work.slice swap use {used} of {mx} MB ({used * 100 // mx} %) for "
+            f"{int(now - self._swap_since) // 60} min; held by {top}"
+        )
+        done = self._episode_scan_done()  # else the scan never ran (off): no group is named
+        if found := describe_groups(self.scan.groups if done else [], self.scan.groups_cut and done):
+            msg += f"; largest tmpfs leftovers: {found}"
+        msg += "; nothing was changed"
+        log.warning("backstop: %s", msg)
+        self.audit({"ts": iso(now), "op": "backstop", "principal": "system", "source": "backstop",
+                    "result": "swap", "reason": msg, "cgroup": self.slice.strip("/"),
+                    "swap_leftovers": self._swap_leftovers()})  # fmt: skip
+        self.emit("backstop_swap", {"key": "backstop_swap", "message": msg, "scope": "build-work.slice"})
 
     def _tmpfs_usage(self) -> str:
         """`/tmp 16900 MB used` for tmpfs mounts with at least leak_alert_mb used (statvfs only)."""
@@ -732,7 +864,8 @@ class BackstopRuntime:
             self.audit({"ts": iso(self.clock()), "op": "job_leftovers", "principal": "system",
                         "source": "backstop", "result": "scanned", "project": project,
                         "request": {"unit": unit, "key": key},
-                        "leftovers": self._public(self.scan.of(unit))})  # fmt: skip
+                        "leftovers": self._public(self.scan.of(unit)),
+                        "leftovers_partial": self.scan.cut})  # fmt: skip
         self._waiting = keep
 
     # ---- memory.oom.group ------------------------------------------------------------------------

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import re
 
 from loadgov.config import KINDS
 from loadgov.daemon.principal import caller_info
 from loadgov.daemon.slot_ops import _err, _text
+from loadgov.engines import jobtmp
 from loadgov.engines.jobs import Job
 from loadgov.engines.limits import iso
 from loadgov.engines.slots import SLOT_FILES, pid_alive
@@ -56,7 +58,36 @@ def _report(args: dict) -> tuple[dict | None, dict | None]:
         if not isinstance(v, bool):
             return None, _err("invalid_args", f"{key} must be a boolean")
         rep[key] = v
+    v = args.get("tmpdir_removed_mb")
+    if v is not None:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1e9:
+            return None, _err("invalid_args", "tmpdir_removed_mb must be a number >= 0")
+        rep["tmpdir_removed_mb"] = float(v)
+    v = args.get("tmpdir_left")
+    if v is not None:
+        if not isinstance(v, str) or not v.strip() or len(v) > 200:
+            return None, _err("invalid_args", "tmpdir_left must be a reason of at most 200 characters")
+        rep["tmpdir_left"] = v
     return rep, None
+
+
+def _tmpdir(d, args: dict, unit: str) -> tuple[dict | None, dict | None]:
+    """`tmpdir` of a job_start: {path, dev, ino} of the directory the client made. A malformed value is
+    `invalid_args`; a well-formed one outside the configured base or not named `job_dir_name(unit)` is not
+    taken over (the reply says `tmpdir: false`), so the daemon never removes what it was not told to own."""
+    t = args.get("tmpdir")
+    if t is None:
+        return None, None
+    ok = isinstance(t, dict) and isinstance(t.get("path"), str) and len(t["path"]) <= 400
+    ok = ok and all(
+        isinstance(t.get(k), int) and not isinstance(t.get(k), bool) and t[k] >= 0 for k in ("dev", "ino")
+    )
+    if not ok:
+        return None, _err("invalid_args", "tmpdir must be {path, dev, ino}")
+    path = t["path"]
+    if os.path.dirname(path) != d.jobs.tmpdir_base or os.path.basename(path) != jobtmp.job_dir_name(unit):
+        return None, None
+    return {"path": path, "dev": t["dev"], "ino": t["ino"]}, None
 
 
 def endings(d, args) -> dict:
@@ -92,7 +123,8 @@ def _unregistered(d, unit: str, args: dict, peer_pid: int | None) -> Job | str |
     tail = unit.removesuffix(".scope").rsplit("-", 1)[-1]
     if peer_pid is None or not tail.isdigit() or int(tail) != peer_pid:
         return f"overrun report for {unit} refused: the peer is not the loadctl run that started it"
-    j = Job("light", project.strip(), label.strip(), unit, "", peer_pid, None, peer_pid, None, d.clock())
+    j = Job("light", project.strip(), label.strip(), unit, "", peer_pid, None, peer_pid, None, d.clock(),
+            routed=args.get("routed") is True)  # fmt: skip
     return d.jobs.unregistered_overrun(j)
 
 
@@ -133,6 +165,14 @@ def handle(d, op: str, args: dict, peer_pid: int | None) -> dict:
             if hit:
                 d.jobs.overrun(hit, why)
                 d.watch.note_overrun(hit.project, hit.label)
+                if hit.routed and d.jobs.routes.block(hit.project, hit.label, d.clock(), why):
+                    d.audit.append({
+                        "ts": iso(d.clock()), **ctx, "op": "route_light", "principal": "system",
+                        "result": "blocked", "project": hit.project,
+                        "reason": f"routed gate {hit.label} hit its light limit ({why}): retried once as a "
+                                  "real gate, never routed again until the owner clears it",
+                        "request": {"kind": "gate", "label": hit.label},
+                    })  # fmt: skip
             else:
                 rep.pop("overrun")  # not a light job, or nothing to report: ignored
         j = d.jobs.end(unit, reason, rep)
@@ -153,6 +193,8 @@ def handle(d, op: str, args: dict, peer_pid: int | None) -> dict:
         if j and j.slot and not (d.jobs.scope_reader(j.cgroup) or "").strip():
             # a scope that still has processes keeps the slot; the tick frees it when the scope empties
             released = d.slots.release(j.slot, j.owner_pid)["released"]
+        if j is None:
+            d.jobs.tmp_reported(unit, rep)
         d._after_change(ctx)
         return {"ok": True, "unit": unit, "ended": j is not None, "released": released}
     kind = args.get("kind")
@@ -196,8 +238,17 @@ def handle(d, op: str, args: dict, peer_pid: int | None) -> dict:
             return _err("invalid_args", f"pid {owner} does not hold the {slot} slot")
         if not bound:
             slot = None  # a nested grant: the job runs in its own scope but binds no slot
-    j = Job(kind, project, label, unit, cgroup, pid, d.jobs.start_of(pid), owner, slot, registered, key=key)
+    routed = args.get("routed")
+    if routed is not None and (not isinstance(routed, bool) or kind != "light"):
+        return _err("invalid_args", "routed must be a boolean and only for a light job")
+    tmpdir, bad = _tmpdir(d, args, unit)
+    if bad:
+        return bad
+    if tmpdir:
+        tmpdir["owner_start"] = d.jobs.start_of(owner)
+    j = Job(kind, project, label, unit, cgroup, pid, d.jobs.start_of(pid), owner, slot, registered,
+            key=key, routed=bool(routed), tmpdir=tmpdir)  # fmt: skip
     d.jobs.add(j)
     d.backstop.on_job(unit, cgroup)  # memory.oom.group = 1 on the new scope (backstop enabled only)
     d._after_change({**ctx, "project": project})
-    return {"ok": True, "unit": unit, "slot": slot, "bound": bound}
+    return {"ok": True, "unit": unit, "slot": slot, "bound": bound, "tmpdir": tmpdir is not None}

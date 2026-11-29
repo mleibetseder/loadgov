@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -13,6 +14,16 @@ from loadgov.config import Config, parse_config
 from loadgov.host.procfs import HostFS
 
 PARITY_TOML = Path(__file__).with_name("parity.toml")
+
+
+@pytest.fixture(autouse=True)
+def _private_system_temp(tmp_path_factory, monkeypatch):
+    """The system temp dir of every test is private: the default job TMPDIR base of `loadctl run`
+    (`<system temp dir>/loadgov-jobs`, ILM-63) must never be the host's /tmp."""
+    systmp = tmp_path_factory.mktemp("systmp")
+    monkeypatch.setattr("tempfile.tempdir", str(systmp))
+    yield
+    shutil.rmtree(systmp, ignore_errors=True)  # factory dirs are not covered by the retention policy
 
 
 def parity_config(**overrides) -> Config:

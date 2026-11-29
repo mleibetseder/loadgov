@@ -51,6 +51,10 @@ SET_KEYS = {
     "ram_floor_gb",
     "ttl", "until", "reason", "project",
     "image_window", "image_timezone", "image_beta_interval_h", "image_clear",
+    "quiet_enabled", "quiet_window", "quiet_timezone", "quiet_max_cores", "quiet_clear",
+    "compile_day_width", "compile_day_window", "compile_timezone", "compile_day_clear",
+    "heavy_day_width", "heavy_day_window", "heavy_timezone", "heavy_day_clear",
+    "day_enabled", "day_window", "day_timezone", "day_max_cores", "day_cpu_pct", "day_clear",
 }  # fmt: skip
 POST_KEYS = {
     "/v1/set": SET_KEYS,

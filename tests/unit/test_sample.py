@@ -47,6 +47,7 @@ def take(host, now=NOW, mirrors=("loop-a",)):
     out["backstop"] = {"enabled": False, "applied": False, "memory_max_mb": None, "memory_swap_max_mb": None,
                        "capped_mb": None, "via": None, "oom_kills": 0, "max_events": 0, "swap_fail_events": 0, "last_event": None, "note": None,
                        "shmem_mb": None, "file_mb": None, "leak_alert_mb": 1024, "leak_alerts": 0,
+                       "swap_used_mb": None, "swap_max_mb": None, "swap_top": [], "swap_alerts": 0, "swap_leftovers": [], "swap_leftovers_scan": None, "leftovers_partial": False,
                        "projects": {}, "leftovers": []}  # fmt: skip
     out["strays"] = {"enabled": True, "enforce": False, "check_s": 300, "last_check": None, "items": []}
     out["rest"] = {
@@ -68,10 +69,24 @@ def take(host, now=NOW, mirrors=("loop-a",)):
     out["slots"] = SlotManager(host.fs).summary()  # added by the daemon too
     out["jobs"] = []  # likewise
     out["light"] = {"running": 0, "max": 4, "per_project_max": 2, "cpu_quota_pct": 100,
-                    "memory_max_mb": 1024, "max_runtime_s": 600}  # fmt: skip
+                    "memory_max_mb": 1024, "max_runtime_s": 600,
+                    "route": {"enabled": False, "max_mb": 700, "max_s": 360, "min_samples": 5, "running": 0,
+                              "routed": 0, "kept": 0, "retried": 0, "never": [], "blocked": []}}  # fmt: skip
+    out["job_tmpdir"] = {"enabled": True, "base": "/tmp/loadgov-jobs", "off_projects": []}
     out["image"] = {"window": "00:00-06:00", "timezone": "UTC", "source": "config", "in_window": False, "next_window_start": None,
                     "max_runtime_min": 90, "beta_interval_h": 48, "max_per_night": 6,
-                    "env_allow": ["PATH"], "queued": 0, "running": 0, "queue": []}  # fmt: skip
+                    "env_allow": ["PATH"], "separate_slot": False, "queued": 0, "running": 0, "queue": []}  # fmt: skip
+    out["quiet"] = {"enabled": False, "active": False, "window": "23:00-07:00", "timezone": "UTC", "max_cores": 2.0,
+                    "source": "config", "next_change": None, "next_change_local": None, "build_work_cores": None,
+                    "docker": {"enabled": True, "warning": None, "budget_cores": None, "busy": False,
+                               "builders": [], "note": None, "uncapped": []}}  # fmt: skip
+    out["day"] = {"enabled": False, "active": False, "applies": False, "window": "07:00-23:00", "timezone": "UTC",
+                  "max_cores": 3.5, "target_cpu_pct": 65.0, "source": "config", "next_change": None,
+                  "next_change_local": None}  # fmt: skip
+    out["compile"] = {"width": 1, "quiet": False, "day": {"width": 1, "window": "07:00-23:00", "timezone": "UTC",
+                                                          "source": "config", "active": True},
+                      "backoff": {"active": False, "reason": None, "since": None}}  # fmt: skip
+    out["heavy"] = out["compile"]
     out["job_stats"] = []
     out["projects"] = {}
     out["alerts"] = {"active": [], "events": []}

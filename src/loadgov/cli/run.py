@@ -14,10 +14,20 @@ Under `[slots] enforce` loadctl opens the lock file itself and the job inherits 
 flock lives as long as loadctl run or the job does and never only in the daemon. The daemon binds the
 slot to the job's scope (`job_start`), so it is released when the scope empties, even if loadctl died.
 
+Every job gets a private TMPDIR (mode 0700, TMPDIR, TMP and TEMP) that loadctl removes at the job's end,
+exactly that directory and only after checking its identity (engines/jobtmp.py, ILM-63). A run nested in a
+governed job (`LOADGOV_JOB` set) makes none and keeps the parent's. If loadctl dies, the daemon removes it.
+
 Exit codes: the job's (128+n when killed by signal n), 137 after `--on-floor kill`, 3 daemon not
 reachable (the job did not start), 5 daemon error, 2 usage, 1 headroom wait timed out, 75 `--no-wait` and
 the host has no room or the slot is busy, 76 a light job overran its runtime or memory limit, 77 `--start-by`
 passed before the job started.
+
+A `gate` the daemon routes into the light lane (`[light] route_gates`, small history, ILM-59) runs as a
+light job. When that run overruns (76) loadctl says so on stderr (`ROUTED_GATE_RETRY`) and runs the command
+once more as a real gate in the heavy queue; the label is then never routed again. The exit code is the real
+gate's. Routing is skipped for `--headroom level|none`, `--floor-mb`, `--start-by` and a run inside another
+governed job.
 """
 
 from __future__ import annotations
@@ -36,6 +46,7 @@ from dataclasses import asdict, dataclass, field
 from loadgov.cli import loadctl
 from loadgov.cli.client import DaemonUnavailable
 from loadgov.config import KINDS, LightConfig
+from loadgov.engines import jobtmp
 
 KIND_SLOT = {"gate": "heavy", "compile": "compile", "image": "heavy"}  # an image build queues like a gate
 GATE_CONFIRM_S = 30.0  # a gate that already holds the slot confirms after 30 s, others use the config (60)
@@ -244,6 +255,8 @@ class Deps:
     find_cgroup: Callable = _find_cgroup
     oom_kills: Callable = _read_oom_kills  # cgroup -> oom_kill count or None
     unit_result: Callable = _unit_result  # scope unit -> systemd Result ("oom-kill", "success", ...) or None
+    mktmp: Callable = jobtmp.create  # (base, name) -> {"path", "dev", "ino"}; the job's private TMPDIR
+    rmtmp: Callable = jobtmp.remove_mb  # (base, path, dev, ino) -> (removed_mb, None) | (None, why left)
     pid: int = field(default_factory=os.getpid)
 
     def __post_init__(self):
@@ -270,6 +283,10 @@ def add_run_parser(sub) -> None:
     r.add_argument(
         "--start-by", type=float, help=argparse.SUPPRESS
     )  # epoch seconds: image runner, window end
+    r.add_argument(
+        "--no-tmpdir", action="store_true",
+        help="no private TMPDIR for this job (the compat shims pass it: their environment stays as it was)",
+    )  # fmt: skip
     r.add_argument("--slice", help=argparse.SUPPRESS)  # tests: a private slice instead of build-work-*
     r.add_argument("job_cmd", nargs=argparse.REMAINDER, metavar="cmd", help="-- command and arguments")
 
@@ -278,6 +295,44 @@ def _remaining(a, d: Deps) -> float | None:
     """Seconds left until `--start-by` (at least 1), None without it."""
     start_by = getattr(a, "start_by", None)
     return None if start_by is None else max(1.0, start_by - d.now())
+
+
+def _wants_route(a, st: dict) -> bool:
+    """A gate the light lane can honour as asked: the full headroom wait, no memory floor kill, no start
+    deadline, and not nested in another governed job (which may hold the heavy slot for it)."""
+    return (
+        a.kind == "gate"
+        and not getattr(a, "no_route", False)
+        and a.headroom == "full"
+        and a.floor_mb is None
+        and not getattr(a, "start_by", None)
+        and not os.environ.get("LOADGOV_JOB")
+        and bool(((st.get("light") or {}).get("route") or {}).get("enabled"))
+    )
+
+
+def _run_routed(a, d: Deps) -> int | None:
+    """Ask the daemon; when it routes the gate run it as a light job. None: not routed, run as a gate.
+    A routed run that overruns is run again as a real gate (once: the daemon never routes the label again,
+    and `no_route` keeps this retry out of the lane whatever it answers)."""
+    r = loadctl.request(a.socket, "route", {"kind": "gate", "project": a.project, "label": a.label})
+    if not r.get("ok") or not r.get("routed"):
+        return None
+    why = r.get("reason")
+    print(f"loadctl: ROUTED_LIGHT {a.label}: gate runs in the light lane ({why})", file=sys.stderr)
+    light = argparse.Namespace(**vars(a))
+    light.kind, light.routed, light.light_overrun = "light", True, None
+    code = run_command(light, d)
+    if code != EXIT_LIGHT_OVERRUN or not light.light_overrun:
+        return code
+    print(
+        f"loadctl: ROUTED_GATE_RETRY {a.label}: the routed run hit the light limit ({light.light_overrun}); "
+        "running it again as a real gate, this label is not routed again",
+        file=sys.stderr,
+    )
+    gate = argparse.Namespace(**vars(a))
+    gate.no_route = True
+    return run_command(gate, d)  # the real gate's exit code is the final one
 
 
 def _release(a, slot: str | None, pid: int) -> None:
@@ -395,6 +450,8 @@ def run_command(a, deps: Deps | None = None) -> int:
         r = loadctl.request(a.socket, "status")
         if not r.get("ok"):
             return _error(r)
+        if _wants_route(a, r["status"]) and (code := _run_routed(a, d)) is not None:
+            return code
         held = False
         if slot:  # slot first, then the headroom wait while holding it
             ns = argparse.Namespace(
@@ -424,6 +481,42 @@ def run_command(a, deps: Deps | None = None) -> int:
         return 130
 
 
+def _job_tmpdir(a, d: Deps, st: dict, unit: str, env: dict) -> dict | None:
+    """The job's private TMPDIR (ILM-63): made here, announced with `job_start`, removed at the end.
+    None (and `env` untouched) when the daemon has it off or does not know it (an old daemon), the
+    project opted out, or this run is nested in a governed job, which keeps its parent's TMPDIR."""
+    cfg = st.get("job_tmpdir") or {}
+    if (
+        getattr(a, "no_tmpdir", False)
+        or not cfg.get("enabled")
+        or a.project in cfg.get("off_projects", [])
+        or os.environ.get("LOADGOV_JOB")
+    ):
+        return None
+    try:
+        tmp = d.mktmp(cfg["base"], jobtmp.job_dir_name(unit))
+    except (OSError, KeyError) as e:
+        print(f"loadctl: no private TMPDIR for {a.label} ({e}); the job keeps the caller's", file=sys.stderr)
+        return None
+    env.update(TMPDIR=tmp["path"], TMP=tmp["path"], TEMP=tmp["path"])
+    tmp["base"] = cfg["base"]
+    return tmp
+
+
+def _remove_tmpdir(tmp: dict | None, d: Deps) -> dict:
+    """Remove exactly the directory `_job_tmpdir` made; the `job_end` keys that say what happened."""
+    if not tmp:
+        return {}
+    try:
+        mb, left = d.rmtmp(tmp["base"], tmp["path"], tmp["dev"], tmp["ino"])
+    except Exception as e:  # noqa: BLE001 - loadctl must still send job_end and return the job's code
+        mb, left = None, f"removal failed: {type(e).__name__}: {e}"
+    if left:
+        print(f"loadctl: TMPDIR_LEFT {tmp['path']}: {left}", file=sys.stderr)
+        return {"tmpdir_left": left[:200]}
+    return {"tmpdir_removed_mb": mb}
+
+
 def _run_held(
     a, d: Deps, cmd: list[str], slot: str | None, lock_fd: int | None, bound: dict, key: str | None = None
 ) -> int:
@@ -451,6 +544,7 @@ def _run_held(
     light = light_limits(st) if a.kind == "light" else None
     argv = systemd_run_argv(unit, slice_, a.kind, cmd, d.rustc_running() if slot else False, light)
     env = job_env(os.environ, st["limits"]["effective"], a.kind, st["memory"]["avail_mb"], scope_unit)
+    tmp = _job_tmpdir(a, d, st, unit, env)
     caught: list[int] = []
 
     def kill_scope(signum: int) -> None:
@@ -488,6 +582,10 @@ def _run_held(
                 job["slot"] = slot
             if key:
                 job["key"] = key
+            if getattr(a, "routed", False):
+                job["routed"] = True
+            if tmp:
+                job["tmpdir"] = {k: tmp[k] for k in ("path", "dev", "ino")}
             reply = loadctl.request(a.socket, "job_start", job)
             registered = bool(reply.get("ok"))
             if registered and slot:
@@ -520,11 +618,13 @@ def _run_held(
                 print(f"LIGHT_OVERRUN {a.label}: {why}", file=sys.stderr)
             if "overrun" in outcome:
                 code = EXIT_LIGHT_OVERRUN
+                a.light_overrun = why  # a routed gate's caller reads this (_run_routed)
     finally:
         for sig, h in old.items():
             signal.signal(sig, h)
+        tmp_end = _remove_tmpdir(tmp, d)  # before job_end, so the audit line can say what happened
         if registered or "overrun" in outcome:  # an overrun is reported even when job_start failed
-            end = {"unit": scope_unit}
+            end = {"unit": scope_unit, **tmp_end}
             if job_code is not None:  # how the job ended, so the daemon can name the cause
                 end["exit_code"] = 128 - job_code if job_code < 0 else job_code
                 if job_code < 0:
@@ -535,6 +635,8 @@ def _run_held(
                 end["oom_kill"] = True
             if "overrun" in outcome:  # kind/project/label serve a daemon that no longer knows the unit
                 end.update(overrun=outcome["overrun"], kind=a.kind, project=a.project, label=a.label)
+                if getattr(a, "routed", False):
+                    end["routed"] = True
             with contextlib.suppress(DaemonUnavailable, OSError, ValueError, KeyError, TypeError):
                 loadctl.request(a.socket, "job_end", end)  # a failed report never changes the exit code
     return 128 - code if code < 0 else code

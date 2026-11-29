@@ -251,7 +251,7 @@ def test_loadctl_run_sends_exit_code_signal_and_cancel(fake_host, tmp_path, monk
         ends.clear()
         h = Host(host, procs().pid, code=code)
         go(monkeypatch, d, h.deps, "--kind", "impl", "--project", "web-app", "--label", "x", "--", "true")
-        assert {k: v for k, v in ends[0].items() if k != "unit"} == want
+        assert {k: v for k, v in ends[0].items() if k not in ("unit", "tmpdir_removed_mb")} == want
     last = d.jobs.endings.recent()[0]
     assert (last["exit_code"], last["signal"], last["cause"]) == (137, 9, "failed")
 

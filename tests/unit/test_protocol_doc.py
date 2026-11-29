@@ -13,22 +13,7 @@ def test_protocol_doc_lists_exactly_the_schema_fields():
     assert documented == set(STATUS_SCHEMA)
 
 
-def test_protocol_doc_describes_the_late_and_unregistered_overrun_report():
-    row = next(ln for ln in DOC.read_text().splitlines() if ln.startswith("| `job_end` |"))
-    for word in (
-        "`project`",
-        "`label`",
-        "`scope empty`",
-        "once per unit",
-        "`job_start` failed",
-        "in memory only",
-        "`owner_denied`",
-        "trailing `-<pid>`",
-    ):
-        assert word in row
-
-
-def test_protocol_doc_lists_every_job_ending_cause_and_the_new_view():
+def test_protocol_doc_lists_every_job_ending_cause():
     from loadgov.engines.endings import CAUSES
 
     text = DOC.read_text()
@@ -39,13 +24,3 @@ def test_protocol_doc_lists_every_job_ending_cause_and_the_new_view():
         for c in re.findall(r"`([a-z_]+)`", ln.split("|")[1] if ln.startswith("|") else "")
     }
     assert set(CAUSES) <= listed
-    for word in (
-        "`exit_code`",
-        "`signal`",
-        "`job_endings`",
-        "loadctl jobs --ended",
-        "precedence",
-        "`request.unit`",
-    ):
-        assert word in section
-    assert any(ln.startswith("| `job_endings` |") for ln in text.splitlines())

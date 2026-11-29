@@ -47,7 +47,19 @@ from loadgov.config import (
     load_config,
     thresholds,
 )
-from loadgov.daemon import backstop_ops, image_ops, job_ops, memguard_ops, recover, slot_ops, stray_ops
+from loadgov.daemon import (
+    backstop_ops,
+    day_ops,
+    image_ops,
+    job_ops,
+    memguard_ops,
+    quiet_ops,
+    recover,
+    route_ops,
+    slot_ops,
+    stray_ops,
+    width_ops,
+)
 from loadgov.daemon.audit import AuditLog
 from loadgov.daemon.compat import render_env, write_env
 from loadgov.daemon.fleet import FleetCollector, build_view
@@ -56,7 +68,11 @@ from loadgov.daemon.principal import caller_info, owner_denial
 from loadgov.daemon.rest import DEFAULT_TOKENS_FILE, RestServer
 from loadgov.daemon.state import StateStore
 from loadgov.daemon.ui import UiServer
+from loadgov.engines import jobtmp
 from loadgov.engines import slots as slots_engine
+from loadgov.engines.backoff import Backoff
+from loadgov.engines.compile_width import SlotWidth
+from loadgov.engines.day import DayLimits
 from loadgov.engines.governor import PRIMARY, Governor, event_line
 from loadgov.engines.headroom import decide, decide_light, decide_review, paused_reasons, profile_factor
 from loadgov.engines.history import COLUMNS, SOCKET_MAX, History, row_for
@@ -65,6 +81,7 @@ from loadgov.engines.jobs import JobTable
 from loadgov.engines.limits import Limits, iso
 from loadgov.engines.memguard import thresholds as guard_thresholds
 from loadgov.engines.projects import ProjectMeter
+from loadgov.engines.quiet import QuietNights
 from loadgov.engines.slots import SlotManager
 from loadgov.engines.timers import parse_ttl, parse_until
 from loadgov.engines.watch import LegacyTee, Watch, interval_top3, legacy_line
@@ -175,6 +192,7 @@ class Daemon:
         memguard_options: dict | None = None,  # test-only MemGuardRuntime arguments (fake signals, docker)
         backstop_options: dict | None = None,  # test-only BackstopRuntime arguments (target slice)
         stray_options: dict | None = None,  # test-only StrayRuntime arguments (fake signals)
+        quiet_options: dict | None = None,  # test-only QuietDocker arguments (fake docker, names, present)
         config_path: str | None = None,  # re-read on SIGHUP
         hostname: str | None = None,  # test-only: the name the default host id is derived from
     ):
@@ -201,11 +219,21 @@ class Daemon:
             self.audit.append({"ts": iso(clock()), "op": "host_id_changed", "principal": "system",
                                "source": "config", "before": saved_host, "after": self.host_id,
                                "reason": "host.id in the config differs from the saved id"})  # fmt: skip
+        self.day = DayLimits(fs.cpu_count)
+        self.day.restore(self.store.load_day())
+        self._day_active: bool | None = None  # None until the first day_step
+        try:  # a start in the window keeps the day values from the load
+            day_cfg = self.day.effective(config.day)
+            day = self.day.values(day_cfg, clock()) if day_cfg.enabled else {}
+        except Exception:  # never let the day block stop the daemon from starting; the first day_step retries
+            log.exception("day limits: cannot compute the day values at start; using the profile values")
+            day = {}
         self.limits = Limits(
             config.profiles,
             self.store.load(config.default_profile, set(config.profiles)),
             clock,
             config.default_profile,
+            day=day,
         )
         slots_engine.set_compile_lock(config.compile_lock)
         self.slots = SlotManager(fs, clock, config.slots_enforce)
@@ -213,11 +241,13 @@ class Daemon:
         self.jobs = JobTable(fs, clock, pattern=self._project_containers)
         self.slots.docker_cpu = self.jobs.docker_cpu
         self.slots.expected_s = self.jobs.stats.expected_s
-        self.slots.compile_cfg = config.compile
+        self.slots.compile_cfg, self.slots.heavy_cfg = config.compile, config.heavy
         self.slots.expected_peak = self.jobs.expected_peak_mb
+        self.slots.heavy_peak = self.jobs.expected_heavy_peak_mb
         self.slots.memory = self._memory_view
         self.slots.work_running = self._work_running
         self.slots.url_template = self.jobs.url_template = config.keys.url
+        self.jobs.tmpdir_base = config.jobs.tmpdir_base or jobtmp.default_base()
         self.projects = ProjectMeter(
             fs, lambda: self.jobs.jobs, self._waiting_projects, self._configured_projects, clock
         )
@@ -227,6 +257,9 @@ class Daemon:
         self.jobs.stats.restore(self.store.load_job_stats())
         self.jobs.endings.restore(self.store.load_job_endings())
         self.jobs.peaks.restore(self.store.load_compile_peaks())
+        self.jobs.routes.restore(self.store.load_light_route())
+        self.jobs.heavy_peaks.restore(self.store.load_block("heavy_peaks"))
+        self.jobs.tmp_restore(self.store.load_block("job_tmp"))
         self.image = ImageTrain(clock)
         self.image.restore(self.store.load_image())
         self.memguard = memguard_ops.MemGuardRuntime(self, **(memguard_options or {}))
@@ -237,7 +270,25 @@ class Daemon:
             lambda: self.jobs.jobs, **{"runner": self.runner, **(backstop_options or {})},
         )  # fmt: skip
         self.jobs.on_end = self.backstop.job_ended  # read-only tmpfs leftover scan at a job's end
+        self.slots.slice_caps = self.backstop.slice_caps  # the compile admission's slice-headroom check
         self.history = History(os.path.join(state_dir, "history.csv"), clock)
+        self.quiet = QuietNights(fs.cpu_count)
+        self.quiet.restore(self.store.load_quiet())
+        self.quiet_docker = quiet_ops.QuietDocker(
+            fs, clock, state_dir, self.audit.append, **{
+                "names": lambda: self.memguard.docker.cached_names()[0], **(quiet_options or {})},
+        )  # fmt: skip
+        self._quiet_active: bool | None = None  # None until the first step
+        self._docker_busy = False
+        self.compile_width, self.heavy_width = SlotWidth(), SlotWidth()
+        self.compile_width.restore(self.store.load_compile_day())
+        self.heavy_width.restore(self.store.load_block("heavy_day"))
+        self.backoff = Backoff()  # not saved: after a restart the first sample decides again
+        self.slots.width = self._slot_width
+        self.slots.image_lane = lambda: self.config.image.separate_slot  # ILM-60: read live (reload)
+        self.slots.backoff = lambda: self.backoff.active
+        # the width of each slot at the last width_step; None until the first
+        self._widths: dict[str, int | None] = {"heavy": None, "compile": None}
         self.strays = stray_ops.StrayRuntime(self, **(stray_options or {}))
         if self.slots.owner_hold_reason() and not self.limits.state.hold:
             self.limits.set_flag("hold", self.slots.owner_hold_reason())  # the flag follows the saved hold
@@ -323,8 +374,9 @@ class Daemon:
         self.fleet.poke()
         self.audit.configure(c.audit.max_mb, c.audit.keep)
         self.slots.set_enforce(c.slots_enforce)
-        self.slots.compile_cfg = c.compile  # live: the next slot decision uses it
+        self.slots.compile_cfg, self.slots.heavy_cfg = c.compile, c.heavy  # live: the next slot decision
         self.slots.url_template = self.jobs.url_template = c.keys.url
+        self.jobs.tmpdir_base = c.jobs.tmpdir_base or jobtmp.default_base()
         self.governor.enforce = c.governor_enforce
         self.sampler.psi_busy_gate_pct = c.headroom.psi_busy_gate_pct
         self.sampler.disk_busy = self.watch.disk_busy = c.levels.disk_busy
@@ -353,15 +405,16 @@ class Daemon:
     def _work_running(self, pid: int) -> bool:
         """Build work other than the compile of `pid` and its own ancestry: a registered job but a light one,
         or a held heavy slot (also a legacy holder), unless the waiter runs inside it (its gate or impl job:
-        the job whose scope holds the pid or an ancestor, the heavy holder that is an ancestor)."""
+        the job whose scope holds the pid or an ancestor, the heavy holder that is an ancestor). With two
+        heavy holders (ILM-58) any one that is not the waiter's ancestor counts."""
         chain = self.slots.ancestry(pid)
         for j in self.jobs.jobs.values():
             if j.kind == "light" or j.pid in chain or any(self.slots._in_scope(c, j.cgroup) for c in chain):
                 continue
             return True
         heavy = self.slots.slots["heavy"]
-        if heavy.holder:
-            return self.slots._ancestor_holder(heavy.holder, [pid]) is None
+        if heavy.holders:
+            return any(self.slots._ancestor_holder(h, [pid]) is None for h in heavy.holders)
         return bool(heavy.legacy) and heavy.legacy.get("pid") not in chain
 
     def _waiting_projects(self) -> list[str]:
@@ -378,8 +431,12 @@ class Daemon:
         s = self.sampler.sample()
         self._expire()  # an expired override must not feed the guard for one more tick
         self._memguard_step(s)  # then the guard's pause/abort, ahead of the slower engines
+        self._backoff_step(s)  # on the guard's fresh view, before any slot grants on this tick
         self.fast_tick()
         self._watch_step(s)
+        self.day_step()
+        self.quiet_step()
+        self.width_step()
         self._governor_step(self.sampler.cpu_times)
         self._backstop_step()
         self._strays_step()
@@ -392,7 +449,12 @@ class Daemon:
             s["heavy_slot"] = {**s["heavy_slot"], "stuck": s["slots"]["heavy"]["stuck"]}
         s["jobs"] = self.jobs.summary()
         s["light"] = self.light_status()
+        s["job_tmpdir"] = self.job_tmpdir_status()
         s["image"] = self.image_status()
+        s["quiet"] = self.quiet_status()
+        s["day"] = self.day_status()
+        s["compile"] = self.width_status("compile")
+        s["heavy"] = self.width_status("heavy")
         s["job_stats"] = self.jobs.stats.summary()
         s["projects"] = self.projects.summary()
         s["alerts"] = self.watch.summary()
@@ -534,7 +596,14 @@ class Daemon:
             self.store.save(self.limits.state, self.slots.to_state(), self.jobs.to_state(),
                             self.memguard.engine.to_state(), self.jobs.stats.to_state(),
                             self.image.to_state(), self.host_id, self.jobs.endings.to_state(),
-                            compile_peaks=self.jobs.peaks.to_state())  # fmt: skip
+                            compile_peaks=self.jobs.peaks.to_state(),
+                            quiet=self.quiet.to_state(),
+                            compile_day=self.compile_width.to_state(),
+                            day=self.day.to_state(),
+                            light_route=self.jobs.routes.to_state(),
+                            heavy_day=self.heavy_width.to_state(),
+                            heavy_peaks=self.jobs.heavy_peaks.to_state(),
+                            job_tmp=self.jobs.tmp_to_state())  # fmt: skip
         except OSError as e:
             log.error("cannot save state: %s", e)
             return False
@@ -593,7 +662,14 @@ class Daemon:
             "cpu_quota_pct": c.cpu_quota_pct,
             "memory_max_mb": c.memory_max_mb,
             "max_runtime_s": c.max_runtime_s,
+            "route": route_ops.status(self),
         }
+
+    def job_tmpdir_status(self) -> dict:
+        """What `loadctl run` needs for the private job TMPDIR: the switch, the resolved base and the
+        projects that opted out (`[projects.<name>] job_tmpdir = false`)."""
+        c = self.config.jobs
+        return {"enabled": c.tmpdir, "base": self.jobs.tmpdir_base, "off_projects": list(c.tmpdir_off)}
 
     def image_hold(self) -> bool:
         """An owner hold or the drain profile: no new image job starts and no start time is planned."""
@@ -609,6 +685,162 @@ class Daemon:
         return self.image.status(
             self.image_cfg(), self.clock(), expected, self.image_hold(), self.config.keys.url, limit
         )
+
+    def quiet_cfg(self):
+        """`[quiet]` with the owner's runtime override on top."""
+        return self.quiet.effective(self.config.quiet)
+
+    def quiet_step(self, docker: bool = True) -> None:
+        """Quiet nights: the system cap on `max_cores` while a night is active (half of it while a BuildKit
+        builder is busy, which gets the other half), the builder caps (`docker`: on the tick only, so a
+        request never waits for docker), and one audit line at each start and end of a night."""
+        try:
+            cfg, now = self.quiet_cfg(), self.clock()
+            cap = self.quiet.cap(cfg, now)
+            build = quiet_ops.split(cap) if cap is not None and cfg.docker else None
+            budget = build[1] if build else None
+            if docker:
+                self._docker_busy = self.quiet_docker.step(budget, self.config.governor_enforce)
+            busy = budget is not None and self._docker_busy
+            if cap is None:
+                self.limits.system_caps.pop("max_cores", None)
+            else:
+                why = self.quiet.reason(cfg, now)
+                if busy:
+                    why += (
+                        f"; {budget:g} of them go to a busy BuildKit builder"
+                        if budget > 0
+                        else f"; build work keeps its minimum of {build[0]:g} while a BuildKit builder runs"
+                    )
+                self.limits.system_caps["max_cores"] = (build[0] if busy else cap, why)
+            active = cap is not None
+            if active != self._quiet_active and (active or self._quiet_active is not None):
+                self.audit.append({"ts": iso(now), "op": "quiet", "principal": "system", "source": "quiet",
+                                   "result": "start" if active else "end",
+                                   "reason": self.quiet.reason(cfg, now) if active
+                                   else f"quiet hours {cfg.window} {cfg.timezone} over"})  # fmt: skip
+            self._quiet_active = active
+            if docker:
+                self.sync_env()  # the env shim shows the capped max_cores (written only when it changed)
+        except Exception:  # quiet nights must never stop sampling; the next tick decides again
+            log.exception("quiet step failed")
+
+    def quiet_status(self) -> dict:
+        cfg = self.quiet_cfg()
+        cap = self.limits.system_caps.get("max_cores")
+        return {**self.quiet.status(cfg, self.clock()), "build_work_cores": cap[0] if cap else None,
+                "docker": self.quiet_docker.status(cfg.docker)}  # fmt: skip
+
+    def day_cfg(self):
+        """`[day]` with the owner's runtime override on top."""
+        return self.day.effective(self.config.day)
+
+    def day_step(self) -> None:
+        """Daytime limits: hand the limits engine the default profile's day values ({} outside the window),
+        one audit line at each start and end of the window. A change of the values moves the baseline like an
+        owner profile switch (agent overrides looser than the new one are cancelled); so does the first step
+        after a start while the day block is on, which may have missed an edge while the daemon was down."""
+        try:
+            cfg, now = self.day_cfg(), self.clock()
+            values = self.day.values(cfg, now)
+            first = self._day_active is None
+            self.limits.set_day(values, force=first and cfg.enabled)
+            active = bool(values)
+            if active != self._day_active and (active or not first):
+                self.audit.append({"ts": iso(now), "op": "day", "principal": "system", "source": "day",
+                                   "result": "start" if active else "end",
+                                   "reason": self.day.reason(cfg, now)})  # fmt: skip
+            self._day_active = active
+            if self.limits.events:
+                self._after_change({"source": "day"})
+            else:
+                self.sync_env()  # the env shim shows the day values (written only when they changed)
+        except Exception:  # the day block must never stop sampling; the next tick decides again
+            log.exception("day step failed")
+
+    def day_status(self) -> dict:
+        applies = self.limits.state.profile == self.limits.default_profile
+        return self.day.status(self.day_cfg(), self.clock(), applies)
+
+    def width_engine(self, name: str) -> SlotWidth:
+        return self.heavy_width if name == "heavy" else self.compile_width
+
+    def slot_cfg(self, name: str):
+        """`[compile]` or `[heavy]` with the owner's day-width override on top."""
+        base = self.config.heavy if name == "heavy" else self.config.compile
+        return self.width_engine(name).effective(base)
+
+    def _quiet_now(self, now: float) -> bool:
+        return self.quiet.window(self.quiet_cfg(), now)[0]
+
+    def _slot_width(self, name: str) -> int:
+        """How many holders a slot may have now: its day width (1 in a quiet night), capped at 1 while the
+        slots are backed off (system > owner settings)."""
+        now = self.clock()
+        width = self.width_engine(name).width(self.slot_cfg(name), now, self._quiet_now(now))
+        return 1 if self.backoff.active else width
+
+    def width_step(self) -> None:
+        """One audit line, op `<slot>_width`, when a slot's width changes (a window edge, a quiet night, an
+        owner setting, a back-off); a wider slot grants its waiters at once. A narrower one stops nobody
+        (engines/slots.py)."""
+        try:
+            now, grew = self.clock(), False
+            for name, noun in (("heavy", "heavy job"), ("compile", "compile")):
+                cfg, eng = self.slot_cfg(name), self.width_engine(name)
+                width = self._slot_width(name)
+                before, self._widths[name] = self._widths[name], width
+                if before is None or width == before:
+                    continue
+                inside = eng.in_window(cfg, now)
+                why = (f"quiet hours: 1 {noun} at a time" if self._quiet_now(now)
+                       else f"backed off: {self.backoff.reason}" if self.backoff.active and inside
+                       else f"day window {cfg.day_window} {cfg.timezone}" if inside and width > 1
+                       else f"outside the day window {cfg.day_window} {cfg.timezone}")  # fmt: skip
+                self.audit.append({"ts": iso(now), "op": f"{name}_width", "principal": "system",
+                                   "source": name, "result": "changed", "before": before, "after": width,
+                                   "reason": f"{name} slot width {before} -> {width}: {why}"})  # fmt: skip
+                grew = grew or width > before
+            if grew and self.slots.tick():
+                self._after_change({})
+        except Exception:  # the width must never stop sampling; the next tick decides again
+            log.exception("width step failed")
+
+    def width_status(self, name: str) -> dict:
+        """`<slot>.width` is the width now (the back-off included), `backoff` the system cap behind it."""
+        now = self.clock()
+        st = self.width_engine(name).status(self.slot_cfg(name), now, self._quiet_now(now))
+        return {**st, "width": self._slot_width(name), "backoff": self.backoff.status()}
+
+    def _backoff_step(self, s: dict) -> None:
+        """The hard condition (ILM-58): under memory, swap or CPU pressure the heavy and compile slots are 1
+        wide. Audits `slot_backoff` at the start and end of an episode, one warning alert per episode. A check
+        that fails counts as a trigger (fail closed) and takes the same path as any other."""
+        now = self.clock()
+        try:
+            mg = self.memguard.engine
+            whys = self.backoff.triggers(
+                self.config.backoff, now, s, mg.thresholds_view()[1], mg.pressure_now(),
+                sum(1 for e in mg.paused if e.kind == "guard"), self.config.memguard.swap_free_min_mb,
+            )  # fmt: skip
+        except Exception:  # never stop sampling; an unreadable sample counts as pressure
+            log.exception("back-off check failed")
+            whys = ["back-off check failed (see the log)"]
+        edge = self.backoff.step(self.config.backoff, now, whys)
+        if edge is None:
+            return
+        try:  # the episode is decided; reporting it must never stop sampling
+            calm = self.config.backoff.calm_samples
+            reason = (self.backoff.reason if edge == "start"
+                      else f"calm for {calm} samples after: {self.backoff.reason}")  # fmt: skip
+            self.audit.append({"ts": iso(now), "op": "slot_backoff", "principal": "system",
+                               "source": "backoff", "result": edge, "reason": reason})  # fmt: skip
+            if edge == "start":
+                self.emit_event("slot_backoff", {"message": f"heavy and compile width 1: {reason}"})
+            else:
+                self.emit_resolved("slot_backoff", "Slot width backed off: host under pressure")
+        except Exception:
+            log.exception("back-off report failed")
 
     def _image_alerts(self) -> dict:
         """Alerts of the image train for the watch: a running image job past `max_runtime_min` (never a kill)
@@ -760,7 +992,12 @@ class Daemon:
                     "slots": slots,
                     "jobs": self.jobs.summary(),
                     "light": self.light_status(),
+                    "job_tmpdir": self.job_tmpdir_status(),
                     "image": self.image_status(),
+                    "quiet": self.quiet_status(),
+                    "day": self.day_status(),
+                    "compile": self.width_status("compile"),
+                    "heavy": self.width_status("heavy"),
                     "job_stats": self.jobs.stats.summary(),
                     "projects": self.projects.summary(),
                     "rest": self.rest.status(),
@@ -789,6 +1026,11 @@ class Daemon:
             if args is not None and not isinstance(args, dict):
                 return {"ok": False, "error": "bad_request", "message": "args must be an object"}
             return image_ops.handle(self, op, args or {}, peer_pid)
+        if op in ("route", "route_clear", "route_block"):
+            args = req.get("args")
+            if args is not None and not isinstance(args, dict):
+                return {"ok": False, "error": "bad_request", "message": "args must be an object"}
+            return route_ops.handle(self, op, args or {}, peer_pid)
         if op in ("job_start", "job_end"):
             args = req.get("args")
             if args is not None and not isinstance(args, dict):
@@ -976,12 +1218,35 @@ class Daemon:
         bad = self._bad_types(args)
         if bad:
             return {"ok": False, "error": "bad_request", "message": bad}
+        if op == "set" and any(k in args for k in day_ops.SET_KEYS):
+            mixed = (*PARAM_ARGS, "profile", "ttl", "until", "project", *image_ops.SET_KEYS,
+                     *quiet_ops.SET_KEYS, *width_ops.SET_KEYS)  # fmt: skip
+            if any(args.get(k) is not None for k in mixed):
+                return {"ok": False, "error": "invalid_args",
+                        "message": "day settings cannot be mixed with other settings"}  # fmt: skip
+            return day_ops.set_settings(self, args, peer_pid, rest_peer)
+        if op == "set" and any(k in args for k in width_ops.SET_KEYS):
+            mixed = (*PARAM_ARGS, "profile", "ttl", "until", "project", *image_ops.SET_KEYS,
+                     *quiet_ops.SET_KEYS)  # fmt: skip
+            if any(args.get(k) is not None for k in mixed):
+                slot = "heavy" if any(k in args for k in width_ops.KEYS["heavy"]) else "compile"
+                return {"ok": False, "error": "invalid_args",
+                        "message": f"{slot} settings cannot be mixed with other settings"}  # fmt: skip
+            return width_ops.set_settings(self, args, peer_pid, rest_peer)
+        if op == "set" and any(k in args for k in quiet_ops.SET_KEYS):
+            mixed = (*PARAM_ARGS, "profile", "ttl", "until", "project", *image_ops.SET_KEYS)
+            if any(args.get(k) is not None for k in mixed):
+                return {"ok": False, "error": "invalid_args",
+                        "message": "quiet settings cannot be mixed with limit or image settings"}  # fmt: skip
+            return quiet_ops.set_settings(self, args, peer_pid, rest_peer)
         if op == "set" and any(k in args for k in image_ops.SET_KEYS):
             if any(args.get(k) is not None for k in (*PARAM_ARGS, "profile", "ttl", "until", "project")):
                 return {"ok": False, "error": "invalid_args",
                         "message": "image settings cannot be combined with limit settings"}  # fmt: skip
             return image_ops.set_settings(self, args, peer_pid, rest_peer)
         self._expire()  # replies and decisions use exact expiry, not the last tick's
+        self.day_step()  # a window edge since the last tick counts now
+        self.quiet_step(docker=False)  # a night that started or ended since the last tick counts now
         ctx = {**caller_info(self.fs, peer_pid), "op": op, "project": args.get("project"), "request": args}
         principal = "agent"
         if rest_peer is not None:
@@ -1038,6 +1303,7 @@ class Daemon:
         self.sampler.prime()
         self._link_compat()
         self._expire()  # drop entries that expired while the daemon was down
+        self.day_step()  # the first, forced day step: a start in the window begins on the day values
         self._after_change({})  # audit/persist what loading or expiring changed
         self.sync_env(force=True)
         old_umask = os.umask(0o177)  # socket 0600
@@ -1077,6 +1343,7 @@ class Daemon:
                 except Exception:  # keep the loop alive; the heartbeat stops if no tick succeeds
                     log.exception("tick failed")
         heartbeat.stop()
+        self.quiet_docker.drain()  # audit lines the docker worker queued since the last tick
         self.fleet.stop()
         tasks = [t for t in (rest_task, ui_task, ha_task) if t]
         for t in tasks:

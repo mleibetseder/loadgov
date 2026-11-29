@@ -240,6 +240,11 @@ def _dur(s) -> str:
     return f"{s:.1f}s" if s < 60 else f"{int(s // 60)}m{int(s % 60):02d}s"
 
 
+def _status(r: dict) -> str:
+    """The status, with the age when the run is stale: `queued (stale, 41d)`."""
+    return f"{r['status']} (stale, {r['age_days']}d)" if r.get("stale") else r["status"]
+
+
 def format_runs(rows: list[dict]) -> str:
     if not rows:
         return "no runs"
@@ -247,7 +252,7 @@ def format_runs(rows: list[dict]) -> str:
     body = [
         (
             r["id"],
-            r["status"],
+            _status(r),
             r["workflow"]["stem"],
             r["event"],
             r["project"],
@@ -280,7 +285,7 @@ def format_run(run: dict) -> str:
     wf = run["workflow"]
     key = f" key {run['key']}" if run.get("key") else ""
     lines = [
-        f"run {run['id']}: {run['status']}",
+        f"run {run['id']}: {_status(run)}",
         f"workflow {wf['name']} ({wf['file']}), event {run['event']}, project {run['project']}{key}",
         f"host {run['host_id']}, sha {run.get('sha') or '-'}, ref {run.get('ref') or '-'}",
         f"created {run['created_at']}, finished {run['finished_at'] or '-'}",

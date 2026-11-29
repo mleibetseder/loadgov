@@ -447,6 +447,14 @@ class MemGuard:
         why = rule.pressure(self.avail, self.swap, st.baseline, self._swap_free, self._fall)
         return rule.calm(self.avail) and why is None  # the same rules as a sample, the trend included
 
+    def pressure_now(self) -> str | None:
+        """The global rule's pressure reason for the last sample (its trend, swap surge and swap headroom
+        rules included), None when calm or before the first sample. Read by the slot back-off."""
+        rule, st = self.rule_map.get("global"), self.state.get("global")
+        if rule is None or st is None or self.avail is None or st.baseline is None:
+            return None
+        return rule.pressure(self.avail, self.swap, st.baseline, self._swap_free, self._fall)
+
     def drain_events(self) -> list[dict]:
         ev, self.events = self.events, []
         return ev

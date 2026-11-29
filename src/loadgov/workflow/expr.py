@@ -42,16 +42,21 @@ _TOKEN = re.compile(
 )
 
 
+_BLANK_TAIL = re.compile(r"\s*\Z")
+
+
 def _tokens(text: str) -> list[tuple[str, str, int]]:
     out, pos = [], 0
     while pos < len(text):
-        if text[pos:].strip() == "":
+        if _BLANK_TAIL.match(text, pos):
             break
         m = _TOKEN.match(text, pos)
         if not m or m.end() == pos:
             bad = text[pos:].lstrip()[:12]
             raise ExprError(f"unsupported expression syntax at {bad!r} (in {text.strip()!r})")
         kind = m.lastgroup
+        if len(out) >= MAX_TOKENS:  # stop at token MAX_TOKENS + 1, never tokenise the rest
+            raise ExprError(f"expression has more than {MAX_TOKENS} tokens")
         out.append((kind, m.group(kind), m.start(kind)))
         pos = m.end()
     return out
@@ -61,8 +66,6 @@ class _P:
     def __init__(self, text: str):
         self.text, self.toks, self.i = text, _tokens(text), 0
         self.depth = 0
-        if len(self.toks) > MAX_TOKENS:
-            raise ExprError(f"expression has more than {MAX_TOKENS} tokens")
 
     def peek(self):
         return self.toks[self.i] if self.i < len(self.toks) else (None, None, len(self.text))

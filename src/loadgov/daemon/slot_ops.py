@@ -105,14 +105,25 @@ def handle(d, op: str, args: dict, peer_pid: int | None) -> dict:
     kind = args.get("kind")
     if kind is not None and kind not in KINDS:
         return _err("invalid_args", f"kind must be one of: {', '.join(KINDS)}")
-    if not isinstance(args.get("client_lock", False), bool):
-        return _err("bad_request", "client_lock must be a boolean")
+    for flag in ("client_lock", "any_seat"):
+        if not isinstance(args.get(flag, False), bool):
+            return _err("bad_request", f"{flag} must be a boolean")
     if d.slots.enforce and not args.get("client_lock"):
         return _err("invalid_args", "enforce mode requires --fd N or loadctl run: the client holds the lock")
     if not pid_alive(pid):
         return _err("invalid_args", f"holder pid {pid} is not running")
     reply = d.slots.acquire(
-        names[0], project, label, pid, wait, t, args.get("client_lock") is True, peer_pid, kind, key
+        names[0],
+        project,
+        label,
+        pid,
+        wait,
+        t,
+        args.get("client_lock") is True,
+        peer_pid,
+        kind,
+        key,
+        any_seat=args.get("any_seat") is True,
     )
     d._after_change({**ctx, "project": project})
     return reply
@@ -122,8 +133,8 @@ def _release_denial(d, name: str, pid: int, args: dict, peer_pid: int | None) ->
     """Only the holder (or a process below it: its shell's `loadctl`, a `loadctl run` job in its scope)
     may release or leave the queue; anyone else needs an owner claim. None means allowed."""
     s = d.slots.slots[name]
-    h = s.holder
-    if not ((h and h.kind == "job" and h.pid == pid) or any(w.pid == pid for w in s.queue)):
+    h = s.holder_of(pid)
+    if not (h or any(w.pid == pid for w in s.queue)):
         return None  # nothing to release for this pid: the no-op answer reveals nothing new
     if is_self_or_descendant(d.fs, peer_pid, pid):
         return None
@@ -196,7 +207,7 @@ def _scope_target(d, s, h) -> tuple[dict | None, str | None]:
     if not pids:
         return None, f"scope {h.scope} has no processes"
     if h.client_lock or d.slots.enforce:
-        ident = _lock_identity(d.fs, s.lock)
+        ident = _lock_identity(d.fs, s.seat_files(h.seat)[0])
         if ident is None or not any(
             p in _kernel_lockers(d.fs, ident) or _holder_has_lock_open(d.fs, p, ident) for p in pids
         ):
@@ -228,8 +239,8 @@ def _cancel_target(d, name: str) -> tuple[dict | None, str | None]:
     if source == "loadgov" and start is None:
         return None, f"holder pid {pid} has no recorded start time; its identity cannot be verified"
     if source == "legacy" or d.slots.enforce or (h is not None and h.client_lock):
-        # the holder's pid must still have the lock file open
-        ident = _lock_identity(d.fs, s.lock)
+        # the holder's pid must still have the lock file (of its seat) open
+        ident = _lock_identity(d.fs, s.seat_files(h.seat if h is not None else 0)[0])
         if ident is None or not (
             pid in _kernel_lockers(d.fs, ident) or _holder_has_lock_open(d.fs, pid, ident)
         ):

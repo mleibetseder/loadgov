@@ -14,4 +14,4 @@ up() {
 }
 up || exec "$LEGACY_DIR/hwmon/guarded" "$@"
 project=$(basename "$PWD")
-exec "$LOADCTL" run --kind compile --project "${project:-root}" --label guarded --headroom level --floor-mb 2560 --on-floor kill -- "$@"
+exec "$LOADCTL" run --kind compile --no-tmpdir --project "${project:-root}" --label guarded --headroom level --floor-mb 2560 --on-floor kill -- "$@"

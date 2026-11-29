@@ -251,7 +251,7 @@ def test_off_is_todays_behaviour_exactly(tmp_path):
     m = SlotManager(fs, stat_reader=lambda p: stat_text(p))
     assert m.compile_cfg.memory_admission is False
     assert m.acquire("compile", "web-app", "big", 5, True, kind="compile")["status"] == "granted"
-    assert "memory_admission" not in m.summary()["heavy"]
+    assert m.summary()["heavy"]["memory_admission"] is False  # ILM-58: the heavy slot has the flag too
 
 
 def test_no_sample_yet_never_blocks(tmp_path):
@@ -288,7 +288,7 @@ def test_config_defaults_and_validation():
 
 def test_example_config_block_is_valid_when_uncommented():
     text = Path(__file__).resolve().parents[2].joinpath("packaging/config/loadgov.toml.example").read_text()
-    block = text.split("# [compile]\n", 1)[1]
+    block = text.split("# [compile]\n", 1)[1].split("\n\n", 1)[0]  # up to the next block
     lines = [ln[2:].split("#")[0] for ln in block.splitlines() if ln.startswith("# ") and "=" in ln]
     assert parse_config("[compile]\n" + "\n".join(lines) + "\n").compile == CompileConfig()
 

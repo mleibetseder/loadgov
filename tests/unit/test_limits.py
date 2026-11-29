@@ -90,12 +90,6 @@ def test_owner_override_below_profile_is_a_restriction():
     assert r["refused"] and r["restrictedBy"] == "owner"
 
 
-def test_owner_override_at_or_above_profile_is_no_restriction():
-    lim, _ = make()
-    lim.set("owner", {"max_cores": 4.0}, "more")
-    assert lim.restriction() is None
-
-
 def test_freeze_and_hold_flags_restrict():
     lim, _ = make()
     lim.set_flag("freeze", "phone button")
@@ -239,17 +233,18 @@ def test_agent_ram_floor_raising_is_a_tightening_accepted_with_ttl():
     assert lim.effective()["ram_floor_gb"] == 3.0
 
 
-def test_owner_stricter_ram_floor_is_a_restriction():
+@pytest.mark.parametrize(
+    ("param", "value", "restricts"),
+    [("ram_floor_gb", 5.0, True), ("ram_floor_gb", 2.0, False), ("max_cores", 4.0, False)],
+)
+def test_owner_override_is_a_restriction_only_when_stricter_than_the_profile(param, value, restricts):
     lim, _ = make()
-    lim.set("owner", {"ram_floor_gb": 5.0}, "keep memory free")
-    assert lim.restriction()["reason"] == "keep memory free"
-    assert lim.set("agent", {"max_cores": 4.0}, "x")["refused"]
-
-
-def test_owner_looser_ram_floor_is_no_restriction():
-    lim, _ = make()
-    lim.set("owner", {"ram_floor_gb": 2.0}, "tight on ram")
-    assert lim.restriction() is None
+    lim.set("owner", {param: value}, "keep memory free")
+    if restricts:
+        assert lim.restriction()["reason"] == "keep memory free"
+        assert lim.set("agent", {"max_cores": 4.0}, "x")["refused"]
+    else:
+        assert lim.restriction() is None
 
 
 def test_ceiling_never_lowers_the_ram_floor():

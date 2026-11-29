@@ -361,7 +361,7 @@ STATE_MAX_LENGTH = 255
 QUEUE_MAX_ITEMS = 10
 JOBS_MAX_ITEMS = 10
 SLOTS = ("heavy", "compile")
-QUEUE_ATTRS = ("position", "project", "label", "kind", "key", "url", "wait_s", "eta")
+QUEUE_ATTRS = ("lane", "position", "project", "label", "kind", "key", "url", "wait_s", "eta")
 JOB_ATTRS = ("kind", "project", "label", "key", "url", "slot", "since", "eta", "overdue")
 
 
@@ -385,6 +385,12 @@ def _list(value: Any) -> list[dict[str, Any]]:
     return [i for i in value if isinstance(i, dict)] if isinstance(value, list) else []
 
 
+def _lane(waiter: dict[str, Any], slot: str = "heavy") -> str:
+    """The queue a waiter is in; an older daemon publishes no lane: the slot's own queue (heavy or compile)."""
+    lane = waiter.get("lane")
+    return lane if isinstance(lane, str) and lane else slot
+
+
 class LoadgovSlotNextSensor(LoadgovEntity, SensorEntity):
     """Head of a slot's queue: `<key or label>`, or `none` when nobody waits. Unavailable when the daemon
     is older and publishes no `waiters`. The list attribute is kept out of the recorder."""
@@ -402,7 +408,12 @@ class LoadgovSlotNextSensor(LoadgovEntity, SensorEntity):
         waiters = dig(self.status, f"slots.{self._slot}.waiters")
         if not isinstance(waiters, list):
             return None
-        return sorted(_list(waiters), key=lambda w: w.get("position") or 0)
+        # `position` counts within the waiter's lane: order by lane (heavy first, then image), then position.
+        # A status without `lane` (older daemon) is all "heavy", so the order is the position alone as before.
+        return [
+            {**w, "lane": _lane(w, self._slot)}
+            for w in sorted(_list(waiters), key=lambda w: (_lane(w, self._slot) == "image", w.get("position") or 0))
+        ]
 
     @property
     def available(self) -> bool:

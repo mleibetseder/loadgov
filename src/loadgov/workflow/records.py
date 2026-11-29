@@ -243,10 +243,15 @@ class RunStore:
             shutil.rmtree(self.run_dir(i), ignore_errors=True)
         return drop
 
+    @staticmethod
+    def age_days(run_id: str) -> int:
+        """Whole days since the run id's UTC creation time (ValueError for an id that is not one)."""
+        born = datetime.datetime.strptime(run_id[:16], "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.UTC)
+        return (datetime.datetime.now(datetime.UTC) - born).days
+
     def active(self, run_id: str) -> bool:
         try:
-            born = datetime.datetime.strptime(run_id[:16], "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.UTC)
-            if (datetime.datetime.now(datetime.UTC) - born).days >= STALE_ACTIVE_DAYS:
+            if self.age_days(run_id) >= STALE_ACTIVE_DAYS:
                 return False
             return self.load_run(run_id)["status"] in ACTIVE
         except RunRecordError:  # damaged: it may still be in flight, so keep it until it is stale
@@ -301,6 +306,9 @@ class RunStore:
         jobs.sort(key=lambda j: j.get("order", 0))
         run["jobs"] = jobs
         run["status"] = derive_status(jobs)
+        # Display only (ILM-48): `active()` and `prune()` do not read these two fields.
+        run["age_days"] = self.age_days(run_id)
+        run["stale"] = run["status"] in ACTIVE and run["age_days"] >= STALE_ACTIVE_DAYS
         return run
 
     def list_runs(self, limit: int | None = None, on_skip=None) -> list[dict]:

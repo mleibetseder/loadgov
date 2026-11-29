@@ -25,28 +25,15 @@ def put(fs, cgroup, value):
         (d / "memory.min").write_text(f"{value}\n")
 
 
-def test_least_value_along_the_path_wins(fs):
+@pytest.mark.parametrize(
+    ("parent", "expected"),
+    [(64 * MB, 64 * MB), (0, 0), (None, 0), (128 * MB, 96 * MB)],
+    ids=["least-wins", "parent-zero-caps-child", "missing-file-is-zero", "full-protection-is-unit-value"],
+)
+def test_effective_memory_min_is_the_least_value_along_the_path(fs, parent, expected):
     put(fs, "/system.slice/loadgovd.service", 96 * MB)
-    put(fs, "/system.slice", 64 * MB)
-    assert effective_memory_min(fs) == 64 * MB
-
-
-def test_a_parent_at_zero_caps_the_child_at_zero(fs):
-    put(fs, "/system.slice/loadgovd.service", 96 * MB)
-    put(fs, "/system.slice", 0)
-    assert effective_memory_min(fs) == 0
-
-
-def test_a_missing_file_counts_as_zero(fs):
-    put(fs, "/system.slice/loadgovd.service", 96 * MB)
-    put(fs, "/system.slice", None)
-    assert effective_memory_min(fs) == 0
-
-
-def test_full_protection_is_the_unit_value(fs):
-    put(fs, "/system.slice/loadgovd.service", 96 * MB)
-    put(fs, "/system.slice", 128 * MB)
-    assert effective_memory_min(fs) == 96 * MB
+    put(fs, "/system.slice", parent)
+    assert effective_memory_min(fs) == expected
 
 
 def test_unreadable_self_cgroup_is_zero(tmp_path):

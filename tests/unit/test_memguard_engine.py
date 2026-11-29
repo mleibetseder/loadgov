@@ -29,6 +29,12 @@ from loadgov.host.signals import Signals
 FLOORS = [2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0]
 
 
+def guard_events(d) -> list[dict]:
+    """The phone events of the memory guard: without the slot back-off's own alert (ILM-58), which the same
+    low memory starts."""
+    return [e for e in d.watch.summary()["events"] if e["key"] != "slot_backoff"]
+
+
 @pytest.fixture
 def rig(tmp_path, fake_host):
     return Rig(tmp_path, fake_host)
@@ -413,7 +419,7 @@ def test_compile_only_holds_then_aborts_the_largest_rustc_only(rig):
     assert rig.kernel.signals() == [(t["work"], "SIGTERM")]  # the rustc; not claude, not the shell
     ev = rig.events("ABORT")
     assert len(ev) == 1 and "below 1500MB" in ev[0]["reason"]
-    assert [e["key"] for e in rig.d.watch.summary()["events"]] == ["abort"]
+    assert [e["key"] for e in guard_events(rig.d)] == ["abort"]
 
 
 def test_daemon_reaped_and_compile_aborted_in_the_same_tick(rig):
@@ -525,7 +531,7 @@ def test_observe_mode_calls_nothing_and_writes_would_events(tmp_path, fake_host)
     assert all(x.startswith("WOULD ") for x in text if not x.startswith("HOLD"))
     kinds = {e["request"]["event"] for e in r.events()}
     assert {"REAP", "PAUSE", "RESUME"} <= kinds
-    assert not r.d.watch.summary()["events"]  # nothing is pushed to the phone in the shadow
+    assert not guard_events(r.d)  # nothing is pushed to the phone in the shadow
     assert t["work"] and all(e["result"] == "would" for e in r.events("PAUSE"))
 
 
@@ -815,7 +821,7 @@ def test_out_of_scope_daemon_is_reaped_before_any_unrelated_scope_is_frozen(rig)
     rig.step(avail=2900)
     assert rig.freeze_value("loadgov-gate-x.scope") == "1"
     assert rig.kernel.sent == [(800, "SIGTERM")]  # not signalled twice
-    assert [e["key"] for e in rig.d.watch.summary()["events"]] == ["reap", "pause"]
+    assert [e["key"] for e in guard_events(rig.d)] == ["reap", "pause"]
 
 
 def test_a_daemon_inside_a_job_scope_is_not_reaped_before_a_pause(rig):
@@ -1148,7 +1154,7 @@ def test_a_failed_pause_is_dropped_and_never_pushed(rig):
     rig.step(avail=2000)
     assert rig.d.status["memguard"]["paused"] == []
     assert [e["request"]["event"] for e in rig.events()] == ["PAUSE_FAILED"]
-    assert rig.d.watch.summary()["events"] == []
+    assert guard_events(rig.d) == []
 
 
 SCOPE_FREEZE_PATH = "build.slice/build-work.slice/build-work-test.slice/loadgov-gate-x.scope/cgroup.freeze"
