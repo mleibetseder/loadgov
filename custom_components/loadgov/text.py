@@ -47,9 +47,9 @@ class _ImageText(LoadgovEntity, TextEntity):
 
 
 class LoadgovImageWindowText(_ImageText):
-    """One entity for the whole window, not a start and an end time: the daemon takes `HH:MM-HH:MM` as one value
-    (it may cross midnight; start == end is refused), so one write is atomic, while two time entities would need
-    two writes or a read-modify-write that can leave a half-changed window."""
+    """One entity for the whole window, not a start and an end time: the daemon takes `HH:MM-HH:MM` as one
+    value (it may cross midnight; start == end is refused), so one write is atomic, while two time entities
+    would need two writes or a read-modify-write that can leave a half-changed window."""
 
     _field = "window"
     _attr_icon = "mdi:clock-time-eight-outline"

@@ -88,7 +88,8 @@ async def test_writes_send_the_right_payload(hass, aioclient_mock, mock_entry, s
     ]
     assert all(b["reason"] == "Home Assistant" for b in bodies)
     assert all(isinstance(b["image_beta_interval_h"], int) for b in bodies[2:])
-    assert not any(k in b for b in bodies for k in ("max_cores", "profile", "owner"))  # never mixed with limits
+    # never mixed with limits
+    assert not any(k in b for b in bodies for k in ("max_cores", "profile", "owner"))
 
 
 async def test_write_refreshes_the_coordinator(hass, aioclient_mock, mock_entry, status):
@@ -105,11 +106,15 @@ async def test_write_refreshes_the_coordinator(hass, aioclient_mock, mock_entry,
     assert hass.states.get(WINDOW).state == "01:00-02:00"
 
 
-@pytest.mark.parametrize("value", ["", "6:00-7:00", "24:00-05:00", "22:00-04:60", "22:00 - 04:00", "22:00-04:00x", "nonsense"])
+@pytest.mark.parametrize(
+    "value", ["", "6:00-7:00", "24:00-05:00", "22:00-04:60", "22:00 - 04:00", "22:00-04:00x", "nonsense"]
+)
 async def test_malformed_window_is_rejected_before_sending(hass, aioclient_mock, mock_entry, status, value):
     await setup(hass, mock_entry, aioclient_mock, _with_image(status))
     with pytest.raises((HomeAssistantError, ValueError)):  # HA's own pattern check, or the entity's
-        await hass.services.async_call("text", "set_value", {"entity_id": WINDOW, "value": value}, blocking=True)
+        await hass.services.async_call(
+            "text", "set_value", {"entity_id": WINDOW, "value": value}, blocking=True
+        )
     assert posts(aioclient_mock) == []
 
 
@@ -157,7 +162,11 @@ async def test_refused_write_raises_with_the_daemons_message(
         status=http,
         json={"ok": False, "refused": True, "message": message}
         if http == 409
-        else {"ok": False, "error": "owner_denied" if match == "not the owner" else "invalid_args", "message": message},
+        else {
+            "ok": False,
+            "error": "owner_denied" if match == "not the owner" else "invalid_args",
+            "message": message,
+        },
     )
     with pytest.raises(HomeAssistantError, match=match):
         await hass.services.async_call(domain, service, {"entity_id": entity, **data}, blocking=True)

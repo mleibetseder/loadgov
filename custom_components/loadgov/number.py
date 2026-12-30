@@ -38,7 +38,7 @@ NUMBERS = (
     ),
     LoadgovNumberDescription(
         key="max_implementers", param="max_implementers", name_text="Host Max Implementers",
-        native_min_value=0, native_max_value=4, native_step=1, icon="mdi:account-hard-hat",
+        native_min_value=0, native_max_value=64, native_step=1, icon="mdi:account-hard-hat",  # the daemon has the site's maximum
     ),
     LoadgovNumberDescription(
         # the daemon accepts 0-8 (config.RANGES); parallel light jobs, host-wide.

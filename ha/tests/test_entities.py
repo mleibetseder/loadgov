@@ -184,6 +184,21 @@ async def test_number_rejects_out_of_range_ram_floor(hass, aioclient_mock, mock_
     assert posts(aioclient_mock) == []
 
 
+async def test_load_max_above_the_number_range_is_shown_and_not_settable(
+    hass, aioclient_mock, mock_entry, status
+):
+    """The owner may set load_max above 6 with loadctl (ILM-171): the entity shows it, its range stays."""
+    status["limits"]["effective"]["load_max"] = 9.0
+    await setup(hass, mock_entry, aioclient_mock, status)
+    st = hass.states.get("number.host_load_max")
+    assert float(st.state) == 9.0 and float(st.attributes["max"]) == 6.0
+    with pytest.raises(Exception, match="range|6"):
+        await hass.services.async_call(
+            "number", "set_value", {"entity_id": "number.host_load_max", "value": 9.0}, blocking=True
+        )
+    assert posts(aioclient_mock) == []
+
+
 async def test_hold_switch_on_off(hass, aioclient_mock, mock_entry, status):
     await setup(hass, mock_entry, aioclient_mock, status)
     aioclient_mock.post(f"{BASE}/v1/hold", json={"ok": True, "hold": "on"})
@@ -364,8 +379,9 @@ async def test_slot_next_head_waiter_and_bounds(hass, aioclient_mock, mock_entry
     assert st.attributes["project"] == "web-app"
     assert len(st.attributes["queue"]) == 10
     assert st.attributes["queue"][0] == {
-        "lane": "heavy", "position": 1, "project": "web-app", "label": "gate-1", "kind": "gate", "key": "PROJ-42",
-        "url": "https://tracker.example/issues/PROJ-42", "wait_s": 60, "eta": "2026-11-10T10:05:00Z",
+        "lane": "heavy", "position": 1, "project": "web-app", "label": "gate-1", "kind": "gate",
+        "key": "PROJ-42", "url": "https://tracker.example/issues/PROJ-42", "wait_s": 60,
+        "eta": "2026-11-10T10:05:00Z",
     }  # fmt: skip
     assert hass.states.get("sensor.host_compile_slot_next").state == "cargo-build"
 
@@ -425,9 +441,7 @@ async def test_dashboard_queue_card_marks_image_lane(hass, aioclient_mock, mock_
     status["slots"]["heavy"]["waiters"] = [_waiter(1, lane="heavy"), _waiter(1, lane="image", label="img-1")]
     await setup(hass, mock_entry, aioclient_mock, status)
     board = yaml.safe_load((Path(__file__).parents[1] / "dashboard" / "loadgov.yaml").read_text())
-    card = next(
-        c for s in board["views"][0]["sections"] for c in s["cards"] if c.get("type") == "markdown"
-    )
+    card = next(c for s in board["views"][0]["sections"] for c in s["cards"] if c.get("type") == "markdown")
     text = Template(card["content"], hass).async_render()
     assert "- #1 gate-1 (web-app, waiting" in text
     assert "- #1 img-1 (web-app, image lane, waiting" in text
@@ -765,6 +779,19 @@ async def test_image_train_next_start_falls_back_to_the_next_window(
     status["image"] = _image([_image_job(1, planned_start=planned)])
     await setup(hass, mock_entry, aioclient_mock, status)
     assert hass.states.get("sensor.host_image_train_next_start").state == "2026-11-11T23:00:00+00:00"
+
+
+@pytest.mark.parametrize(
+    "queue",
+    [[], [_image_job(1, state="running")], [_image_job(1, planned_start=None)]],
+    ids=["empty", "running only", "waiting job without a start"],
+)
+async def test_image_train_next_start_in_an_open_window_is_not_the_next_window(
+    hass, aioclient_mock, mock_entry, status, queue
+):
+    status["image"] = _image(queue, in_window=True)
+    await setup(hass, mock_entry, aioclient_mock, status)
+    assert hass.states.get("sensor.host_image_train_next_start").state == STATE_UNKNOWN
 
 
 async def test_image_train_next_start_unknown_without_any_time(hass, aioclient_mock, mock_entry, status):

@@ -19,7 +19,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
-from .const import FEATURE_FREEZE, IMAGE_SOURCES, FEATURE_REAP, LEVELS, PROFILE_LABELS, REQUIRES_FREEZE
+from .const import FEATURE_FREEZE, FEATURE_REAP, IMAGE_SOURCES, LEVELS, PROFILE_LABELS, REQUIRES_FREEZE
 from .coordinator import LoadgovConfigEntry, LoadgovCoordinator
 from .entity import LoadgovEntity, dig
 
@@ -386,7 +386,8 @@ def _list(value: Any) -> list[dict[str, Any]]:
 
 
 def _lane(waiter: dict[str, Any], slot: str = "heavy") -> str:
-    """The queue a waiter is in; an older daemon publishes no lane: the slot's own queue (heavy or compile)."""
+    """The queue a waiter is in; an older daemon publishes no lane:
+    the slot's own queue (heavy or compile)."""
     lane = waiter.get("lane")
     return lane if isinstance(lane, str) and lane else slot
 
@@ -412,7 +413,9 @@ class LoadgovSlotNextSensor(LoadgovEntity, SensorEntity):
         # A status without `lane` (older daemon) is all "heavy", so the order is the position alone as before.
         return [
             {**w, "lane": _lane(w, self._slot)}
-            for w in sorted(_list(waiters), key=lambda w: (_lane(w, self._slot) == "image", w.get("position") or 0))
+            for w in sorted(
+                _list(waiters), key=lambda w: (_lane(w, self._slot) == "image", w.get("position") or 0)
+            )
         ]
 
     @property
@@ -490,8 +493,9 @@ class LoadgovImageTrainSensor(LoadgovEntity, SensorEntity):
 
 
 class LoadgovImageTrainNextStartSensor(LoadgovEntity, SensorEntity):
-    """When the train runs next: the planned start of the first job not yet running, else the next window
-    start. A running job has started already, so its planned start is skipped."""
+    """When the train runs next: the planned start of the first job not yet running, else, while the window
+    is closed, the next window start. In an open window that is tomorrow's opening, not the next start, so
+    the state is unknown. A running job has started already, so its planned start is skipped."""
 
     _domain = "sensor"
     _attr_icon = "mdi:train-variant"
@@ -506,9 +510,10 @@ class LoadgovImageTrainNextStartSensor(LoadgovEntity, SensorEntity):
         if image is None:
             return None
         head = next((j for j in _list(image.get("queue")) if j.get("state") != "running"), None)
-        return (_timestamp(head.get("planned_start")) if head else None) or _timestamp(
-            image.get("next_window_start")
-        )
+        start = _timestamp(head.get("planned_start")) if head else None
+        if start or image.get("in_window") is True:
+            return start
+        return _timestamp(image.get("next_window_start"))
 
 
 class LoadgovSlotHolderEtaSensor(LoadgovEntity, SensorEntity):
@@ -629,8 +634,9 @@ class LoadgovProjectMemorySensor(_LoadgovProjectSensor):
 
 
 class LoadgovImageSettingsSourceSensor(LoadgovEntity, SensorEntity):
-    """Where the image window, timezone and beta interval come from: `config` or `override` (the owner's run-time
-    setting). Unavailable when the daemon has no image train, unknown when it does not report `image.source`."""
+    """Where the image window, timezone and beta interval come from: `config` or `override` (the owner's
+    run-time setting). Unavailable when the daemon has no image train, unknown when it does not report
+    `image.source`."""
 
     _domain = "sensor"
     _attr_icon = "mdi:cog-sync"
